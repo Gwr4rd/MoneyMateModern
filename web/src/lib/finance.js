@@ -34,7 +34,8 @@ export function rangeFor(scope, anchorValue, language = "es") {
   if (scope === "semanal") {
     const day = start.getDay();
     start.setDate(start.getDate() - (day === 0 ? 6 : day - 1));
-    end.setDate(start.getDate() + 6);
+    end.setTime(start.getTime());
+    end.setDate(end.getDate() + 6);
     return { start: iso(start), end: iso(end), label: `${shortDate(start, language)} - ${shortDate(end, language)}` };
   }
   if (scope === "diario") {

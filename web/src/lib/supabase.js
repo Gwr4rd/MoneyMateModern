@@ -13,8 +13,8 @@ export function getSupabaseConfig() {
   } catch {
     // Fall through to optional deployment defaults.
   }
-  const url = import.meta.env.VITE_SUPABASE_URL || "";
-  const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || "";
+  const url = import.meta.env?.VITE_SUPABASE_URL || "";
+  const key = import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY || "";
   return { url, key, source: url && key ? "environment" : "none" };
 }
 
