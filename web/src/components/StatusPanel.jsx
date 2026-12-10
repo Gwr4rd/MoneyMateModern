@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { FileSpreadsheet } from "lucide-react";
-import { accountFlowTotals, accountFlowsByType, currency, inRange, rangeFor, statusSummary } from "../lib/finance";
+import { accountFlowTotals, accountFlowsByType, currency, flowRowsByCurrency, inRange, rangeFor, statusSummary } from "../lib/finance";
 import { t } from "../i18n";
 import { PeriodSelect } from "./Filters";
 
@@ -10,15 +10,8 @@ const kinds = [["income", "Ingresos"], ["expense", "Gastos"]];
 export function StatusPanel({ data, scope, anchor, onScope, onAnchor, onExport, language }) {
   const range = useMemo(() => rangeFor(scope, anchor, language), [scope, anchor, language]);
   const rows = useMemo(() => data.transactions.filter((row) => inRange(row, range)), [data.transactions, range]);
-  const flows = accountFlowsByType(rows, data.accounts);
-  const colors = new Map(flows.map(({ label }, index) => [label, palette[index % palette.length]]));
-  const scale = flows.reduce((max, row) => Math.max(max, row.income, row.expense), 0);
-  const totals = statusSummary(rows);
-  const groups = new Map();
-  for (const flow of flows) {
-    if (!groups.has(flow.type)) groups.set(flow.type, []);
-    groups.get(flow.type).push(flow);
-  }
+  const byCurrency = useMemo(() => flowRowsByCurrency(rows, data.accounts, data.currency), [rows, data.accounts, data.currency]);
+  const series = byCurrency.size ? [...byCurrency] : [[data.currency, []]];
 
   return (
     <section className="status-overview">
@@ -28,9 +21,26 @@ export function StatusPanel({ data, scope, anchor, onScope, onAnchor, onExport, 
         {scope !== "todo" ? <input type="date" aria-label={t("Fecha", language)} value={anchor} onChange={(event) => onAnchor(event.target.value)} /> : null}
         <button className="status-export" onClick={() => onExport(scope, anchor)}><FileSpreadsheet size={17} /> {t("Exportar estado XLSX", language)}</button>
       </div>
+      <h2>{range.label}</h2>
+      {series.map(([code, items]) => <CurrencyStatus key={code} code={code} rows={items} accounts={data.accounts} showCode={series.length > 1} language={language} />)}
+    </section>
+  );
+}
+
+function CurrencyStatus({ code, rows, accounts, showCode, language }) {
+  const flows = accountFlowsByType(rows, accounts);
+  const colors = new Map(flows.map(({ label }, index) => [label, palette[index % palette.length]]));
+  const scale = flows.reduce((max, row) => Math.max(max, row.income, row.expense), 0);
+  const totals = statusSummary(rows);
+  const groups = new Map();
+  for (const flow of flows) {
+    if (!groups.has(flow.type)) groups.set(flow.type, []);
+    groups.get(flow.type).push(flow);
+  }
+  return <div className="currency-status">
       <div className="status-period">
-        <h2>{range.label}</h2>
-        <span>{t("Balance", language)} <strong>{currency(totals.balance, data.currency)}</strong></span>
+        {showCode ? <h3>{code}</h3> : null}
+        <span>{t("Balance", language)} <strong>{currency(totals.balance, code)}</strong></span>
       </div>
       <div className="paired-charts">
         {kinds.map(([kind, label]) => {
@@ -40,7 +50,7 @@ export function StatusPanel({ data, scope, anchor, onScope, onAnchor, onExport, 
             <div className="flow-ring" style={{ background: donutGradient(items, totals[kind], colors) }} aria-hidden="true">
               <div />
             </div>
-            <strong>{currency(totals[kind], data.currency)}</strong>
+            <strong>{currency(totals[kind], code)}</strong>
             {items.length > 0 && <ul className="flow-legend">
               {items.map(({ label: account, value }) => <li key={account}>
                 <i style={{ background: colors.get(account) }} />
@@ -58,12 +68,11 @@ export function StatusPanel({ data, scope, anchor, onScope, onAnchor, onExport, 
           {kinds.map(([kind, label]) => <div className={`account-flow-line ${kind}`} key={kind}>
             <span>{t(label, language)}</span>
             <div className="flow-track" aria-hidden="true"><i style={{ width: `${scale ? 100 * item[kind] / scale : 0}%` }} /></div>
-            <strong>{currency(item[kind], data.currency)}</strong>
+            <strong>{currency(item[kind], code)}</strong>
           </div>)}
         </div>)}
       </section>)}
-    </section>
-  );
+    </div>;
 }
 
 function donutGradient(items, total, colors) {

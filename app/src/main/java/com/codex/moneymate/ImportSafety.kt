@@ -13,9 +13,7 @@ data class ImportPreview(
     val unpairedTransfers: Int,
     val firstDate: String,
     val lastDate: String,
-    val currencyCode: String,
-    val income: Double,
-    val expense: Double,
+    val totals: Map<String, DoubleArray>,
     val warnings: List<String>,
 )
 
@@ -60,7 +58,13 @@ object ImportSafety {
         val unpairedTransfers = stagedRows.count {
             it.isTransfer && (it.transferFrom.isBlank() || it.transferTo.isBlank())
         }
-        val summary = staged.summaryBetween(null, null)
+        val totals = linkedMapOf<String, DoubleArray>()
+        for (row in stagedRows) {
+            if (row.isTransfer) continue
+            val code = LedgerRules.currencyCode(row.currency) ?: staged.primaryCurrency()
+            val values = totals.getOrPut(code) { DoubleArray(2) }
+            values[if (row.kind == "income") 0 else 1] += row.amount
+        }
         val warnings = buildList {
             if (stagedRows.isEmpty()) add("El archivo no contiene movimientos válidos.")
             if (unpairedTransfers > 0) add("Hay $unpairedTransfers transferencias sin una cuenta de origen o destino completa.")
@@ -79,9 +83,7 @@ object ImportSafety {
             unpairedTransfers = unpairedTransfers,
             firstDate = staged.earliestDate(),
             lastDate = if (stagedRows.isEmpty()) "" else staged.latestDate(),
-            currencyCode = staged.primaryCurrency(),
-            income = summary.income,
-            expense = summary.expense,
+            totals = totals,
             warnings = warnings,
         )
     }
@@ -95,6 +97,7 @@ object ImportSafety {
             account,
             row.category,
             String.format(Locale.ROOT, "%.2f", row.amount),
+            if (row.isTransfer) String.format(Locale.ROOT, "%.2f", row.amountReceived) else "",
             row.note.trim().lowercase(Locale.ROOT),
             row.description.trim().lowercase(Locale.ROOT),
         ).joinToString("|")

@@ -46,6 +46,7 @@ final class ImportedTxn {
     final String note;
     final String description;
     final String syncId;
+    final String transferRef;
     ImportedTxn(String date, String account, String category, String kind, double amount, String note) {
         this(date, "00:00", account, category, kind, amount, note);
     }
@@ -56,6 +57,9 @@ final class ImportedTxn {
         this(date, time, account, category, kind, amount, note, description, "");
     }
     ImportedTxn(String date, String time, String account, String category, String kind, double amount, String note, String description, String syncId) {
+        this(date, time, account, category, kind, amount, note, description, syncId, "");
+    }
+    ImportedTxn(String date, String time, String account, String category, String kind, double amount, String note, String description, String syncId, String transferRef) {
         this.date = date == null || date.trim().isEmpty() ? "1970-01-01" : date;
         this.time = time == null || time.trim().isEmpty() ? "00:00" : time;
         this.account = account == null || account.trim().isEmpty() ? "Efectivo" : account;
@@ -65,6 +69,7 @@ final class ImportedTxn {
         this.note = note == null ? "" : note;
         this.description = description == null ? "" : description;
         this.syncId = syncId == null ? "" : syncId;
+        this.transferRef = transferRef == null ? "" : transferRef;
     }
 }
 
@@ -72,9 +77,14 @@ final class ImportResult {
     final int accounts;
     final int categories;
     final int transactions;
+    final boolean nativeBackup;
     ImportResult(int accounts, int categories, int transactions) {
+        this(accounts, categories, transactions, false);
+    }
+    ImportResult(int accounts, int categories, int transactions, boolean nativeBackup) {
         this.accounts = accounts;
         this.categories = categories;
         this.transactions = transactions;
+        this.nativeBackup = nativeBackup;
     }
 }

@@ -2010,7 +2010,32 @@ select:focus-visible {
 }
 
 .account-row {
-  grid-template-columns: minmax(0, 1fr) 94px;
+  grid-template-columns: minmax(0, 1fr) max-content;
+}
+
+.planned-button {
+  margin: 8px 0;
+}
+
+.planned-entry {
+  display: grid;
+  gap: 6px;
+  margin-block: 8px;
+  padding-block: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.planned-entry small {
+  color: var(--muted);
+}
+
+.currency-status + .currency-status {
+  margin-top: 24px;
+}
+
+.received-amount {
+  display: block;
+  font-weight: inherit;
 }
 
 .account-row:has(.account-main:disabled) {
@@ -2028,6 +2053,7 @@ select:focus-visible {
 .account-copy strong,
 .account-copy small {
   display: block;
+  overflow-wrap: anywhere;
 }
 
 .account-copy small {
@@ -2245,7 +2271,7 @@ select:focus-visible {
   .transaction-main { grid-template-columns: 30px minmax(0, 1fr) auto; gap: 7px; }
   .transaction-amount { font-size: 12px; }
   .transaction-actions { grid-column: auto; }
-  .account-row { grid-template-columns: minmax(0, 1fr) 88px; }
+  .account-row { grid-template-columns: minmax(0, 1fr) max-content; }
   .account-main { grid-template-columns: 30px minmax(0, 1fr) auto; gap: 6px; }
   .account-actions { grid-column: 2; }
   .status-metrics strong { font-size: 12px; }

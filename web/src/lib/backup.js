@@ -1,10 +1,10 @@
-import { today } from "./finance.js";
+import { currencyCode, receivedAmount, summariesByCurrency, today } from "./finance.js";
 
 export const IMPORT_UNDO_KEY = "moneymate-before-last-import-v2";
 
 export function normalizeSnapshot(snapshot) {
   const source = Array.isArray(snapshot) ? { transactions: snapshot } : (snapshot || {});
-  const currency = source.currency || "PEN";
+  const currency = currencyCode(source.currency);
   const accountMap = new Map();
   for (const account of Array.isArray(source.accounts) ? source.accounts : []) {
     const name = clean(account.name, "Cuenta");
@@ -12,7 +12,7 @@ export function normalizeSnapshot(snapshot) {
     if (!accountMap.has(key)) {
       accountMap.set(key, {
         name,
-        currency: account.currency || currency,
+        currency: currencyCode(account.currency, currency),
         type: clean(account.type, "Cuentas de Banco"),
         balance: Number(account.balance) || 0,
         description: account.description || "",
@@ -46,6 +46,14 @@ export function normalizeSnapshot(snapshot) {
       description: transaction.description || "",
     };
     if (!Number.isFinite(normalized.amount) || !normalized.amount || (normalized.kind === "transfer" && (!normalized.toAccount || normalizeText(normalized.toAccount) === normalizeText(normalized.account)))) continue;
+    if (normalized.kind === "transfer") {
+      const received = receivedAmount(transaction);
+      if (!Number.isFinite(received) || received <= 0) throw new Error("Hay importes de destino inválidos.");
+      normalized.amountReceived = received;
+      normalized.exchangeRate = received / normalized.amount;
+      if (transaction.transferRef) normalized.transferRef = transaction.transferRef;
+      if (transaction.receivedId) normalized.receivedId = transaction.receivedId;
+    }
     const fingerprint = transactionFingerprint(normalized);
     if (seenTransactions.has(normalized.id)) {
       if (seenTransactions.get(normalized.id) === fingerprint) {
@@ -111,6 +119,7 @@ export function prepareBackupImport(raw, currentData, fileName) {
     existingMatches,
     firstDate: dates[0] || "",
     lastDate: dates.at(-1) || "",
+    totals: summariesByCurrency(rows, normalized.data.accounts, normalized.data.currency),
     income: rows.filter((transaction) => transaction.kind === "income").reduce((sum, row) => sum + row.amount, 0),
     expense: rows.filter((transaction) => transaction.kind === "expense").reduce((sum, row) => sum + row.amount, 0),
     warnings,
@@ -123,7 +132,8 @@ export function validateSnapshot(raw) {
   if (!Array.isArray(rows) || (rows.length === 0 && (!validVersion || !Array.isArray(raw.accounts)))
       || rows.some((row) => !row || !validDate(row.date) || !["income", "expense", "transfer"].includes(row.kind)
         || !clean(row.account, "") || !Number.isFinite(Number(row.amount)) || Number(row.amount) === 0
-        || (row.kind === "transfer" && (!clean(row.toAccount, "") || normalizeText(row.account) === normalizeText(row.toAccount))))) {
+        || (row.kind === "transfer" && (!clean(row.toAccount, "") || normalizeText(row.account) === normalizeText(row.toAccount)
+          || !Number.isFinite(receivedAmount(row)) || receivedAmount(row) <= 0)))) {
     throw new Error("El archivo JSON no es un respaldo válido.");
   }
 }
@@ -135,17 +145,25 @@ function snapshotRows(source) {
   // Android v1 exported a matched debit and credit instead of a transfer row.
   const consumed = new Set();
   const restored = [];
+  const incoming = new Map();
+  const legKey = (row) => JSON.stringify(row.transferRef ? ["ref", row.transferRef] : [
+    row.date, row.time, Number(row.amount), row.note || "", row.description || "",
+  ]);
+  for (const [index, row] of rows.entries()) {
+    if (row.kind !== "income" || row.category !== "Transferencia") continue;
+    const key = legKey(row);
+    if (!incoming.has(key)) incoming.set(key, []);
+    incoming.get(key).push(index);
+  }
   for (const [index, row] of rows.entries()) {
     if (row.kind !== "expense" || row.category !== "Transferencia") continue;
-    const pair = rows.findIndex((other, candidate) => !consumed.has(candidate)
-      && other.kind === "income" && other.category === "Transferencia"
-      && normalizeText(other.account) !== normalizeText(row.account)
-      && other.date === row.date && other.time === row.time && Number(other.amount) === Number(row.amount)
-      && (other.note || "") === (row.note || "") && (other.description || "") === (row.description || ""));
-    if (pair === -1) continue;
+    const candidates = incoming.get(legKey(row));
+    const position = candidates?.findIndex((candidate) => normalizeText(rows[candidate].account) !== normalizeText(row.account)) ?? -1;
+    if (position < 0) continue;
+    const [pair] = candidates.splice(position, 1);
     consumed.add(index);
     consumed.add(pair);
-    restored.push({ ...row, kind: "transfer", toAccount: rows[pair].account });
+    restored.push({ ...row, kind: "transfer", toAccount: rows[pair].account, amountReceived: Math.abs(Number(rows[pair].amount)), receivedId: rows[pair].id });
   }
   return [...restored, ...rows.filter((_, index) => !consumed.has(index))];
 }
@@ -159,6 +177,7 @@ export function transactionFingerprint(transaction) {
     normalizeText(transaction.toAccount),
     normalizeText(transaction.category),
     Number(transaction.amount || 0).toFixed(2),
+    transaction.kind === "transfer" ? receivedAmount(transaction).toFixed(2) : "",
     normalizeText(transaction.note),
     normalizeText(transaction.description),
   ].join("|");

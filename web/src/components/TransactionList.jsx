@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRightLeft, CircleDollarSign, Copy, MoreHorizontal, Pencil, ReceiptText, Trash2 } from "lucide-react";
 import { localeFor, t } from "../i18n";
+import { ADJUSTMENT, currency, receivedAmount } from "../lib/finance";
 
 const PAGE_SIZE = 60;
 
-export function TransactionList({ transactions, currencyCode = "PEN", onEdit, onCopy, onDelete, language }) {
+export function TransactionList({ transactions, currencyCode = "PEN", accountCodes, onEdit, onCopy, onDelete, language }) {
   const [limit, setLimit] = useState(PAGE_SIZE);
   const more = useRef(null);
   const pageSize = Math.min(limit, transactions.length);
@@ -20,10 +21,6 @@ export function TransactionList({ transactions, currencyCode = "PEN", onEdit, on
   const dateFormat = useMemo(() => new Intl.DateTimeFormat(localeFor(language), {
     day: "numeric", month: "long", year: "numeric", timeZone: "UTC",
   }), [language]);
-  const moneyFormat = useMemo(() => new Intl.NumberFormat("es-PE", {
-    style: "currency", currency: currencyCode, minimumFractionDigits: 2,
-  }), [currencyCode]);
-
   useEffect(() => {
     if (!hasMore || !more.current || typeof IntersectionObserver === "undefined") return undefined;
     const observer = new IntersectionObserver(([entry]) => {
@@ -47,7 +44,8 @@ export function TransactionList({ transactions, currencyCode = "PEN", onEdit, on
           {rows.map((transaction) => (
             <TransactionRow
               transaction={transaction}
-              formattedAmount={moneyFormat.format(transaction.amount)}
+              fromCode={accountCodes?.get(transaction.account) || currencyCode}
+              toCode={accountCodes?.get(transaction.toAccount) || currencyCode}
               onEdit={onEdit}
               onCopy={onCopy}
               onDelete={onDelete}
@@ -63,12 +61,14 @@ export function TransactionList({ transactions, currencyCode = "PEN", onEdit, on
   );
 }
 
-function TransactionRow({ transaction, formattedAmount, onEdit, onCopy, onDelete, language }) {
+function TransactionRow({ transaction, fromCode, toCode, onEdit, onCopy, onDelete, language }) {
   const [expanded, setExpanded] = useState(false);
   const transfer = transaction.kind === "transfer";
   const income = transaction.kind === "income";
   const Icon = transfer ? ArrowRightLeft : income ? CircleDollarSign : ReceiptText;
-  const movementLabel = t(transfer ? "Transferencia" : income ? "Ingreso" : "Gasto", language);
+  const movementLabel = t(transfer ? "Transferencia" : transaction.category === ADJUSTMENT ? ADJUSTMENT : income ? "Ingreso" : "Gasto", language);
+  const received = receivedAmount(transaction);
+  const showReceived = transfer && (fromCode !== toCode || received !== Number(transaction.amount));
   const title = transaction.note?.trim() || movementLabel;
   const accountMeta = transfer
     ? `${transaction.account} → ${transaction.toAccount}`
@@ -81,7 +81,9 @@ function TransactionRow({ transaction, formattedAmount, onEdit, onCopy, onDelete
           <strong className="transaction-note-primary">{title}</strong>
           <span className="transaction-meta">{movementLabel} · {accountMeta} · {transaction.time}</span>
         </span>
-        <strong className="transaction-amount">{formattedAmount}</strong>
+        <strong className="transaction-amount">{currency(transaction.amount, fromCode)}
+          {showReceived ? <small className="received-amount">→ {currency(received, toCode)}</small> : null}
+        </strong>
       </button>
       <details className="transaction-actions">
         <summary title={t("Acciones", language)} aria-label={t("Acciones", language)}><MoreHorizontal size={20} /></summary>
@@ -91,7 +93,10 @@ function TransactionRow({ transaction, formattedAmount, onEdit, onCopy, onDelete
           <button type="button" className="danger" aria-label={t("Eliminar", language)} onClick={() => onDelete(transaction)}><Trash2 size={17} />{t("Eliminar", language)}</button>
         </div>
       </details>
-      {expanded ? <div className="transaction-detail"><span>{transaction.date} · {transaction.time}</span><span>{accountMeta}</span>{transaction.description ? <span>{transaction.description}</span> : null}</div> : null}
+      {expanded ? <div className="transaction-detail"><span>{transaction.date} · {transaction.time}</span><span>{accountMeta}</span>
+        {showReceived ? <span>1 {fromCode} = {Number((received / Number(transaction.amount)).toPrecision(10))} {toCode}</span> : null}
+        {transaction.description ? <span>{transaction.description}</span> : null}
+      </div> : null}
     </article>
   );
 }

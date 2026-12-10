@@ -1,6 +1,6 @@
-import { Banknote, Eye, EyeOff, Landmark, ListTree, Pencil, Plus, Trash2, WalletCards } from "lucide-react";
+import { Banknote, ClipboardCheck, Eye, EyeOff, Landmark, ListTree, Pencil, Plus, Trash2, WalletCards } from "lucide-react";
 import { accountAccents } from "../lib/accountAccents";
-import { currency } from "../lib/finance";
+import { currency, currencyCode as currencyOf } from "../lib/finance";
 import { t } from "../i18n";
 
 const hasZeroBalance = (account) => Math.abs(Number(account.currentBalance) || 0) < 0.005;
@@ -15,6 +15,7 @@ export function AccountsPanel({
   onAdd,
   onManage,
   onEdit,
+  onReconcile,
   onSelect,
   onToggleHidden,
   onDelete,
@@ -23,7 +24,13 @@ export function AccountsPanel({
   const hiddenCount = accounts.filter(isHiddenAccount).length;
   const accents = accountAccents(accounts.map((account) => account.name));
   const visibleCount = accounts.length - hiddenCount;
-  const totalBalance = accounts.reduce((sum, account) => sum + (account.includeTotal !== false && !account.hidden ? Number(account.currentBalance) || 0 : 0), 0);
+  const totals = new Map();
+  for (const account of accounts) {
+    if (account.includeTotal === false || account.hidden) continue;
+    const code = currencyOf(account.currency, currencyCode);
+    totals.set(code, (totals.get(code) || 0) + (Number(account.currentBalance) || 0));
+  }
+  if (!totals.size) totals.set(currencyCode, 0);
   const visible = accounts
     .filter((account) => full && showHidden ? true : !isHiddenAccount(account))
     .sort((left, right) => {
@@ -55,7 +62,9 @@ export function AccountsPanel({
           </div>
         ) : <WalletCards size={22} />}
       </div>
-      {full ? <div className="accounts-balance"><span>{t("Balance", language)}</span><strong>{currency(totalBalance, currencyCode)}</strong></div> : null}
+      {full ? [...totals].map(([code, balance]) => <div className="accounts-balance" key={code}>
+        <span>{t("Balance", language)}{totals.size > 1 ? ` · ${code}` : ""}</span><strong>{currency(balance, code)}</strong>
+      </div>) : null}
       {groups.map(([name, rows]) => rows.length ? (
         <div className="account-group" key={name}>
           <h3>{t(name, language)}</h3>
@@ -73,11 +82,12 @@ export function AccountsPanel({
                   <small>{automatic ? t("Saldo 0.00 · Oculta automáticamente", language) : account.hidden ? t("Oculta manualmente", language) : t(account.type, language)}</small>
                 </span>
                 <strong className={`account-balance ${!automatic && account.currentBalance < 0 ? "negative" : ""}`}>
-                  {currency(automatic ? 0 : account.currentBalance, currencyCode)}
+                  {currency(automatic ? 0 : account.currentBalance, currencyOf(account.currency, currencyCode))}
                 </strong>
               </button>
               {full ? (
                 <div className="account-actions">
+                  <button onClick={() => onReconcile(account)} title={t("Conciliar saldo", language)} aria-label={`${t("Conciliar saldo", language)}: ${account.name}`}><ClipboardCheck size={17} /></button>
                   <button onClick={() => onEdit(account)} title={t("Editar cuenta", language)} aria-label={`${t("Editar", language)} ${account.name}`}><Pencil size={17} /></button>
                   <button
                     disabled={automatic}

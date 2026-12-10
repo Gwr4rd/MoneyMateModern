@@ -15,6 +15,7 @@ import {
   Search,
   SlidersHorizontal,
   Sun,
+  Trash2,
   WalletCards,
 } from "lucide-react";
 import { t } from "../i18n";
@@ -25,7 +26,7 @@ const navItems = [
   { id: "accounts", label: "Cuentas", icon: WalletCards },
 ];
 
-export function Header({ active, dark, language, onNav, onTheme, onCurrency, onSearch, onNew, onReport, onData, onSync, onManage, onLanguage, onAbout }) {
+export function Header({ active, dark, language, onNav, onTheme, onCurrency, onSearch, onNew, onReport, onData, onTrash, onSync, onManage, onLanguage, onAbout }) {
   const mobileAction = (action) => (event) => {
     event.currentTarget.closest(".mobile-overflow")?.removeAttribute("open");
     action();
@@ -54,6 +55,7 @@ export function Header({ active, dark, language, onNav, onTheme, onCurrency, onS
               <summary><Archive size={20} /> {t("Datos", language)} <ChevronRight className="menu-disclosure" size={14} /></summary>
               <button onClick={mobileAction(onReport)}><FileSpreadsheet size={18} /> {t("Generar reporte", language)}</button>
               <button onClick={mobileAction(onData)}><DatabaseBackup size={18} /> {t("Datos y respaldos", language)}</button>
+              <button onClick={mobileAction(onTrash)}><Trash2 size={18} /> {t("Papelera", language)}</button>
             </details>
             <button onClick={mobileAction(onSync)}><CloudUpload size={20} /> {t("Sincronizar", language)}</button>
             <button onClick={mobileAction(onManage)}><WalletCards size={20} /> {t("Organizar cuentas", language)}</button>

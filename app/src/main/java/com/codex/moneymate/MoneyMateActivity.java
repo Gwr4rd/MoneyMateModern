@@ -71,6 +71,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -79,6 +80,7 @@ public class MoneyMateActivity extends Activity {
     private static final int IMPORT_BACKUP = 4001;
     private static final int EXPORT_BACKUP = 4002;
     private static final int EXPORT_REPORT = 4003;
+    private static final int UNLOCK_DEVICE = 4004;
     private static final String IMPORT_PREVIEW_DB = "moneymate-import-preview.sqlite";
     private static final String IMPORT_RECOVERY_FILE = "moneymate-before-last-import.mmbak";
 
@@ -94,6 +96,11 @@ public class MoneyMateActivity extends Activity {
     private View navIndicator;
     private int selectedNavTab = -1;
     private final ExecutorService timelineLoader = Executors.newSingleThreadExecutor();
+    private final ExecutorService reportWriter = Executors.newSingleThreadExecutor();
+    private final Set<Dialog> openDialogs = Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private PopupWindow openMenu;
+    private boolean locked, authenticating;
+    private Runnable afterUnlock;
     private Future<?> timelineLoad;
     private long timelineRequest;
     private String screen = "trans";
@@ -155,22 +162,46 @@ public class MoneyMateActivity extends Activity {
         language = prefs.getString("language", "es");
         showHiddenAccounts = prefs.getBoolean("show_hidden_accounts", false);
         applyPalette();
-        if (getIntent() != null && getIntent().getData() != null) importBackup(getIntent().getData());
+        locked = prefs.getBoolean("device_lock", false);
+        applyScreenPrivacy();
+        if (getIntent() != null && getIntent().getData() != null) {
+            Uri uri = getIntent().getData();
+            if (locked) afterUnlock = () -> importBackup(uri);
+            else importBackup(uri);
+        }
         period = db.latestMonth();
         statsAnchorDate = db.latestDate();
         transactionAnchorDate = db.latestDate();
-        draw();
+        if (locked) showLockScreen();
+        else draw();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        if (locked) return;
+        resumeSyncTimers();
+    }
+
+    private void resumeSyncTimers() {
         if (prefs != null) {
             if (prefs.getBoolean("supabase_pending_upload", false)) scheduleAutoSync();
             syncHandler.removeCallbacks(cloudPoll);
             syncHandler.postDelayed(cloudPoll, 2500);
         }
+    }
+
+    @Override
+    protected void onStop() {
+        if (prefs != null && prefs.getBoolean("device_lock", false) && !locked) {
+            locked = true;
+            if (openMenu != null) openMenu.dismiss();
+            for (Dialog dialog : new ArrayList<>(openDialogs)) if (dialog != null && dialog.isShowing()) dialog.dismiss();
+            openDialogs.clear();
+            showLockScreen();
+        }
+        super.onStop();
     }
 
     @Override
@@ -184,19 +215,31 @@ public class MoneyMateActivity extends Activity {
     @Override
     protected void onDestroy() {
         timelineLoader.shutdownNow();
+        reportWriter.shutdown();
         super.onDestroy();
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == UNLOCK_DEVICE) {
+            authenticating = false;
+            if (resultCode == RESULT_OK) finishUnlock();
+            return;
+        }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        if (requestCode == IMPORT_BACKUP) importBackup(data.getData());
-        if (requestCode == EXPORT_BACKUP) exportBackup(data.getData());
-        if (requestCode == EXPORT_REPORT) exportReport(data.getData());
+        Uri uri = data.getData();
+        Runnable result = () -> {
+            if (requestCode == IMPORT_BACKUP) importBackup(uri);
+            if (requestCode == EXPORT_BACKUP) exportBackup(uri);
+            if (requestCode == EXPORT_REPORT) exportReport(uri);
+        };
+        if (locked) afterUnlock = result;
+        else result.run();
     }
 
     private void draw() {
+        if (locked || isDestroyed()) return;
         applyPalette();
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -357,6 +400,7 @@ public class MoneyMateActivity extends Activity {
         int width = Math.min(dp(248), getResources().getDisplayMetrics().widthPixels - dp(28));
         PopupWindow popup = new PopupWindow(menuScroll, width, -2, true);
         holder[0] = popup;
+        openMenu = popup;
         popup.setOutsideTouchable(true);
         popup.setBackgroundDrawable(rounded(withAlpha(surface, 251), 14, 1, strokeColor));
         popup.setElevation(dp(8));
@@ -371,6 +415,7 @@ public class MoneyMateActivity extends Activity {
         LinearLayout box = actionList(16, 6);
         addListAction(box, R.drawable.ic_sheet_globe, "Idioma", v -> closeThen(holder, this::languageDialog));
         addListAction(box, R.drawable.ic_sheet_banknote, "Moneda", v -> closeThen(holder, this::currencyDialog));
+        addListAction(box, R.drawable.ic_sheet_shield, "Privacidad", v -> closeThen(holder, this::privacyDialog));
         addListAction(box, darkMode ? R.drawable.ic_sheet_sun : R.drawable.ic_sheet_moon,
                 darkMode ? "Modo claro" : "Modo oscuro", v -> closeThen(holder, this::toggleTheme));
         holder[0] = showActionDialog("Preferencias", box);
@@ -383,10 +428,32 @@ public class MoneyMateActivity extends Activity {
         addListAction(box, R.drawable.ic_sheet_upload, "Exportar respaldo", v -> closeThen(holder, this::openExport));
         addListAction(box, R.drawable.ic_sheet_report, "Generar reporte", v -> closeThen(holder, this::reportDialog));
         addListAction(box, R.drawable.ic_sheet_shield, "Revisar integridad", v -> closeThen(holder, this::integrityDialog));
+        addListAction(box, R.drawable.ic_sheet_undo, "Papelera", v -> closeThen(holder, this::trashDialog));
         if (importRecoveryFile().isFile()) {
             addListAction(box, R.drawable.ic_sheet_undo, "Deshacer última importación", v -> closeThen(holder, this::confirmUndoLastImport));
         }
         holder[0] = showActionDialog("Datos y respaldos", box);
+    }
+
+    private void trashDialog() {
+        AlertDialog[] holder = new AlertDialog[1];
+        LinearLayout list = actionList(16, 6);
+        List<MoneyDb.TrashEntry> entries = db.trash();
+        if (entries.isEmpty()) list.addView(empty("No hay elementos en la papelera."));
+        for (MoneyDb.TrashEntry entry : entries) {
+            String label = ui(entry.account ? "Cuenta" : "Movimiento") + ": " + entry.label;
+            addListAction(list, R.drawable.ic_sheet_undo, label, v -> {
+                if (!db.restoreTrash(entry)) {
+                    toast("No se pudo restaurar. Verifica las cuentas o si el elemento ya existe.");
+                    return;
+                }
+                markLocalDataChanged();
+                holder[0].dismiss();
+                renderScreen();
+                trashDialog();
+            });
+        }
+        holder[0] = showActionDialog("Papelera", list);
     }
 
     private AlertDialog showActionDialog(String title, LinearLayout body) {
@@ -522,6 +589,7 @@ public class MoneyMateActivity extends Activity {
     }
 
     private void renderScreen() {
+        if (locked || isDestroyed()) return;
         if (isDestroyed()) return;
         if (timelineLoad != null) timelineLoad.cancel(true);
         timelineRequest++;
@@ -553,6 +621,7 @@ public class MoneyMateActivity extends Activity {
         }
         content.addView(periods, margins(-1, -2, 0, 10));
         content.addView(topAction("Nuevo movimiento", v -> movementDialog(null)));
+        content.addView(iconSmallButton("Movimientos previstos", R.drawable.ic_menu_period, v -> recurringDialog()), margins(-1, dp(44), 0, 8));
         content.addView(searchModeButton(), margins(-1, dp(42), 0, 8));
         if (importInProgress) content.addView(empty("Cargando datos..."));
         if (hasStoredSupabaseSession() && prefs.getBoolean("supabase_conflict", false)) {
@@ -591,18 +660,21 @@ public class MoneyMateActivity extends Activity {
 
     private void showTransactionResults(List<MoneyDb.Row> rows, boolean searching, boolean daily, boolean total) {
         if (!daily && !searching) {
-            double income = 0, expense = 0, transfer = 0;
+            Map<String, double[]> totals = new LinkedHashMap<>();
             for (MoneyDb.Row row : rows) {
-                if (row.isTransfer()) transfer += row.amount;
-                else if ("income".equals(row.kind)) income += row.amount;
-                else if ("expense".equals(row.kind)) expense += row.amount;
+                double[] values = totals.computeIfAbsent(safeCurrency(row.currency), key -> new double[3]);
+                values[row.isTransfer() ? 2 : "income".equals(row.kind) ? 0 : 1] += row.amount;
             }
-            LinearLayout summary = new LinearLayout(this);
-            summary.setPadding(0, dp(10), 0, dp(18));
-            summary.addView(kpi("Ingresos", money(income), incomeColor), new LinearLayout.LayoutParams(0, -2, 1));
-            summary.addView(kpi("Gastos", money(expense), expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
-            summary.addView(kpi("Transferencias", money(transfer), transferColor), new LinearLayout.LayoutParams(0, -2, 1));
-            content.addView(summary);
+            if (totals.isEmpty()) totals.put(currentCurrencyCode(), new double[3]);
+            totals.forEach((code, amounts) -> {
+                if (totals.size() > 1) content.addView(section(code));
+                LinearLayout summary = new LinearLayout(this);
+                summary.setPadding(0, dp(10), 0, dp(18));
+                summary.addView(kpi("Ingresos", money(amounts[0], code), incomeColor), new LinearLayout.LayoutParams(0, -2, 1));
+                summary.addView(kpi("Gastos", money(amounts[1], code), expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
+                summary.addView(kpi("Transferencias", money(amounts[2], code), transferColor), new LinearLayout.LayoutParams(0, -2, 1));
+                content.addView(summary);
+            });
         }
         if (searching) content.addView(activeSearchStrip(rows.size()));
         if (!total) {
@@ -680,7 +752,7 @@ public class MoneyMateActivity extends Activity {
         return strip;
     }
 
-    private void renderMonthly(List<MoneyDb.Row> rows) {
+    private void renderMonthly(List<MoneyDb.Row> rows, String code) {
         Map<String, double[]> byDay = new LinkedHashMap<>();
         for (MoneyDb.Row r : rows) {
             if (r.isTransfer()) continue;
@@ -695,23 +767,35 @@ public class MoneyMateActivity extends Activity {
         if (byDay.isEmpty()) content.addView(empty("No hay movimientos en este periodo."));
         for (Map.Entry<String, double[]> e : byDay.entrySet()) {
             double balance = e.getValue()[0] - e.getValue()[1];
-            content.addView(simpleLine(e.getKey(), "Ingreso " + money(e.getValue()[0]) + "   Gasto " + money(e.getValue()[1]) + "   Balance " + money(balance)));
+            content.addView(simpleLine(e.getKey(), "Ingreso " + money(e.getValue()[0], code) + "   Gasto " + money(e.getValue()[1], code) + "   Balance " + money(balance, code)));
         }
     }
 
     private void renderTransactionRows(List<MoneyDb.Row> rows, boolean onlyNotes) {
-        String lastDate = "";
-        int shown = 0;
-        for (MoneyDb.Row r : rows) {
-            if (onlyNotes && r.note.trim().isEmpty() && r.description.trim().isEmpty()) continue;
+        List<MoneyDb.Row> visible = rows;
+        if (onlyNotes) {
+            visible = new ArrayList<>();
+            for (MoneyDb.Row row : rows) if (!row.note.trim().isEmpty() || !row.description.trim().isEmpty()) visible.add(row);
+        }
+        if (visible.isEmpty()) content.addView(empty("No hay movimientos para mostrar."));
+        else appendTransactionRows(content, visible, 0);
+    }
+
+    private void appendTransactionRows(LinearLayout target, List<MoneyDb.Row> rows, int start) {
+        String lastDate = start == 0 ? "" : rows.get(start - 1).date;
+        int next = Math.min(rows.size(), start + 80);
+        for (int i = start; i < next; i++) {
+            MoneyDb.Row r = rows.get(i);
             if (!r.date.equals(lastDate)) {
                 lastDate = r.date;
-                content.addView(section(r.date));
+                target.addView(section(r.date));
             }
-            content.addView(transactionRow(r));
-            shown++;
+            target.addView(transactionRow(r));
         }
-        if (shown == 0) content.addView(empty("No hay movimientos para mostrar."));
+        if (next < rows.size()) target.addView(smallButton("Cargar más movimientos", v -> {
+            target.removeView(v);
+            appendTransactionRows(target, rows, next);
+        }));
     }
 
     private void renderStats() {
@@ -720,16 +804,37 @@ public class MoneyMateActivity extends Activity {
             return;
         }
         DateRange range = statsRange();
-        List<MoneyDb.Bar> incomes = db.accountFlowTotalsBetween("income", range.start, range.end);
-        List<MoneyDb.Bar> expenses = db.accountFlowTotalsBetween("expense", range.start, range.end);
         content.addView(statsPeriodHeader());
         content.addView(statusExportAction());
+        Map<String, MoneyDb.AccountTotal> accounts = new LinkedHashMap<>();
+        for (MoneyDb.AccountTotal account : db.accountTotals()) accounts.put(account.name, account);
+        Map<String, List<MoneyDb.Bar>> incomes = byFlowCurrency(db.accountFlowTotalsBetween("income", range.start, range.end), accounts);
+        Map<String, List<MoneyDb.Bar>> expenses = byFlowCurrency(db.accountFlowTotalsBetween("expense", range.start, range.end), accounts);
+        Set<String> codes = new java.util.LinkedHashSet<>(incomes.keySet());
+        codes.addAll(expenses.keySet());
+        if (codes.isEmpty()) codes.add(currentCurrencyCode());
+        for (String code : codes) {
+            if (codes.size() > 1) content.addView(section(code));
+            renderCurrencyStats(incomes.getOrDefault(code, Collections.emptyList()), expenses.getOrDefault(code, Collections.emptyList()), accounts, code);
+        }
+    }
 
+    private Map<String, List<MoneyDb.Bar>> byFlowCurrency(List<MoneyDb.Bar> values, Map<String, MoneyDb.AccountTotal> accounts) {
+        Map<String, List<MoneyDb.Bar>> result = new LinkedHashMap<>();
+        for (MoneyDb.Bar value : values) {
+            MoneyDb.AccountTotal account = accounts.get(value.label);
+            String code = account == null ? currentCurrencyCode() : safeCurrency(account.currency);
+            result.computeIfAbsent(code, key -> new ArrayList<>()).add(value);
+        }
+        return result;
+    }
+
+    private void renderCurrencyStats(List<MoneyDb.Bar> incomes, List<MoneyDb.Bar> expenses, Map<String, MoneyDb.AccountTotal> accounts, String code) {
         LinearLayout charts = new LinearLayout(this);
-        charts.addView(statusChart("Ingresos", incomes, incomeColor), new LinearLayout.LayoutParams(0, -2, 1));
+        charts.addView(statusChart("Ingresos", incomes, incomeColor, code), new LinearLayout.LayoutParams(0, -2, 1));
         LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -2, 1);
         right.leftMargin = dp(8);
-        charts.addView(statusChart("Gastos", expenses, expenseColor), right);
+        charts.addView(statusChart("Gastos", expenses, expenseColor, code), right);
         content.addView(charts, margins(-1, -2, 0, 8));
         if (incomes.isEmpty() && expenses.isEmpty()) {
             content.addView(empty("Sin datos en este periodo."));
@@ -748,12 +853,12 @@ public class MoneyMateActivity extends Activity {
             max = Math.max(max, bar.value);
             balance -= bar.value;
         }
-        TextView net = kpi("Balance", money(balance), textColor);
+        TextView net = kpi("Balance", money(balance, code), textColor);
         net.setPadding(0, dp(8), 0, dp(8));
         content.addView(net);
 
         Map<String, String> types = new LinkedHashMap<>();
-        for (MoneyDb.AccountTotal account : db.accountTotals()) types.put(account.name, displayAccountType(account.type));
+        for (MoneyDb.AccountTotal account : accounts.values()) types.put(account.name, displayAccountType(account.type));
         Map<String, List<String>> groups = new LinkedHashMap<>();
         for (String name : byAccount.keySet()) {
             String type = types.getOrDefault(name, "Cuentas de Banco");
@@ -767,8 +872,8 @@ public class MoneyMateActivity extends Activity {
                 double[] values = byAccount.get(name);
                 LinearLayout row = panel();
                 row.addView(text(name, 14, true, textColor));
-                row.addView(flowBar("Ingresos", values[0], max, incomeColor));
-                row.addView(flowBar("Gastos", values[1], max, expenseColor));
+                row.addView(flowBar("Ingresos", values[0], max, incomeColor, code));
+                row.addView(flowBar("Gastos", values[1], max, expenseColor, code));
                 row.setOnClickListener(v -> {
                     statsDetailAccount = name;
                     renderScreen();
@@ -778,7 +883,7 @@ public class MoneyMateActivity extends Activity {
         }
     }
 
-    private View statusChart(String label, List<MoneyDb.Bar> values, int color) {
+    private View statusChart(String label, List<MoneyDb.Bar> values, int color, String code) {
         LinearLayout box = panel();
         TextView title = text(label, 15, true, color);
         title.setGravity(Gravity.CENTER);
@@ -790,7 +895,7 @@ public class MoneyMateActivity extends Activity {
         box.addView(pie, new LinearLayout.LayoutParams(-1, dp(124)));
         double total = 0;
         for (MoneyDb.Bar bar : values) total += bar.value;
-        TextView amount = text(money(total), 15, true, color);
+        TextView amount = text(money(total, code), 15, true, color);
         amount.setGravity(Gravity.CENTER);
         box.addView(amount);
         for (int i = 0; i < values.size(); i++) {
@@ -804,7 +909,7 @@ public class MoneyMateActivity extends Activity {
         return box;
     }
 
-    private View flowBar(String label, double value, double max, int color) {
+    private View flowBar(String label, double value, double max, int color, String code) {
         LinearLayout line = new LinearLayout(this);
         line.setGravity(Gravity.CENTER_VERTICAL);
         line.setPadding(0, dp(5), 0, 0);
@@ -818,7 +923,7 @@ public class MoneyMateActivity extends Activity {
             track.addView(fill, new LinearLayout.LayoutParams(0, dp(6), (float) (value / max)));
         }
         line.addView(track, new LinearLayout.LayoutParams(0, dp(6), 1));
-        TextView amount = text(money(value), 12, true, color);
+        TextView amount = text(money(value, code), 12, true, color);
         amount.setGravity(Gravity.END);
         amount.setPadding(dp(6), 0, 0, 0);
         line.addView(amount, new LinearLayout.LayoutParams(dp(100), -2));
@@ -842,16 +947,7 @@ public class MoneyMateActivity extends Activity {
         content.addView(head);
 
         List<MoneyDb.Row> rows = filteredAccountRows();
-        List<MoneyDb.Row> flowRows = new ArrayList<>();
-        for (MoneyDb.Row row : rows) {
-            if (!row.isTransfer()) {
-                flowRows.add(row);
-                continue;
-            }
-            String kind = statsDetailAccount.equals(row.transferTo) ? "income" : "expense";
-            flowRows.add(new MoneyDb.Row(row.id, row.date, row.time, statsDetailAccount, "",
-                    kind, row.amount, row.note, row.description));
-        }
+        List<MoneyDb.Row> flowRows = accountFlowRows(rows, statsDetailAccount);
         DateRange range = statsRange();
         TrendChartView trend = new TrendChartView(this);
         trend.setRows(flowRows);
@@ -866,13 +962,22 @@ public class MoneyMateActivity extends Activity {
     }
 
     private List<MoneyDb.Row> filteredAccountRows() {
-        List<MoneyDb.Row> out = new ArrayList<>();
         DateRange range = statsRange();
-        for (MoneyDb.Row row : db.transactionsForDisplay(range.start, range.end)) {
-            if (row.isTransfer() ? statsDetailAccount.equals(row.transferFrom) || statsDetailAccount.equals(row.transferTo)
-                    : statsDetailAccount.equals(row.account)) out.add(row);
+        return db.transactionsForDisplayAccount(statsDetailAccount, range.start, range.end);
+    }
+
+    private List<MoneyDb.Row> accountFlowRows(List<MoneyDb.Row> rows, String account) {
+        List<MoneyDb.Row> flows = new ArrayList<>();
+        for (MoneyDb.Row row : rows) {
+            if (!row.isTransfer()) {
+                flows.add(row);
+                continue;
+            }
+            boolean credit = account.equals(row.transferTo);
+            flows.add(new MoneyDb.Row(row.id, row.date, row.time, account, "",
+                    credit ? "income" : "expense", credit ? row.amountReceived : row.amount, row.note, row.description));
         }
-        return out;
+        return flows;
     }
 
     private View statusExportAction() {
@@ -968,21 +1073,23 @@ public class MoneyMateActivity extends Activity {
             }
             activeAccountId = -1;
         }
-        double capital = 0;
-        double debt = 0;
+        Map<String, double[]> totals = new LinkedHashMap<>();
         for (MoneyDb.AccountTotal a : accounts) {
             if (!a.includeTotal || a.hidden) continue;
-            if (a.balance >= 0) capital += a.balance;
-            else debt += Math.abs(a.balance);
+            double[] values = totals.computeIfAbsent(safeCurrency(a.currency), k -> new double[2]);
+            if (a.balance >= 0) values[0] += a.balance;
+            else values[1] -= a.balance;
         }
-        LinearLayout summary = compactPanel();
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.addView(kpi("Capital", money(capital), incomeColor), new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(kpi("A deber", money(debt), expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(kpi("Balance", money(capital - debt), textColor), new LinearLayout.LayoutParams(0, -2, 1));
-        summary.addView(row);
-        content.addView(summary);
+        totals.forEach((code, values) -> {
+            LinearLayout summary = compactPanel();
+            if (totals.size() > 1) summary.addView(text(code, 12, true, muted));
+            LinearLayout row = new LinearLayout(this);
+            row.addView(kpi("Capital", money(values[0], code), incomeColor), new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(kpi("A deber", money(values[1], code), expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(kpi("Balance", money(values[0] - values[1], code), textColor), new LinearLayout.LayoutParams(0, -2, 1));
+            summary.addView(row);
+            content.addView(summary);
+        });
 
         content.addView(accountActions());
 
@@ -1012,13 +1119,13 @@ public class MoneyMateActivity extends Activity {
         }
         for (Map.Entry<String, List<MoneyDb.AccountTotal>> group : groups.entrySet()) {
             if (group.getValue().isEmpty()) continue;
-            content.addView(accountGroupHeader(group.getKey(), groupTotal(group.getValue())));
+            content.addView(accountGroupHeader(group.getKey(), groupTotalLabel(group.getValue())));
             for (MoneyDb.AccountTotal a : group.getValue()) {
                 content.addView(accountRow(a, accountAccents.get(a.name)));
             }
         }
         if (showHiddenAccounts && !hidden.isEmpty()) {
-            content.addView(accountGroupHeader("Ocultas", 0));
+            content.addView(accountGroupHeader("Ocultas", ""));
             for (MoneyDb.AccountTotal a : hidden) content.addView(accountRow(a, accountAccents.get(a.name)));
         }
         if (!hidden.isEmpty()) content.addView(hiddenAccountsToggle());
@@ -1057,6 +1164,7 @@ public class MoneyMateActivity extends Activity {
         head.addView(iconButton(R.drawable.ic_action_edit, v -> accountDialog(account)), new LinearLayout.LayoutParams(dp(42), dp(40)));
         content.addView(head);
         content.addView(topAction("Nuevo movimiento", v -> movementDialog(null)));
+        content.addView(iconSmallButton("Conciliar saldo", R.drawable.ic_sheet_shield, v -> reconcileDialog(account)), margins(-1, dp(44), 0, 8));
 
         LinearLayout modes = new LinearLayout(this);
         modes.setOrientation(LinearLayout.HORIZONTAL);
@@ -1073,7 +1181,7 @@ public class MoneyMateActivity extends Activity {
         double withdrawals = 0;
         for (MoneyDb.Row r : rows) {
             if (r.isTransfer()) {
-                if (account.name.equals(r.transferTo)) deposits += r.amount;
+                if (account.name.equals(r.transferTo)) deposits += r.amountReceived;
                 else withdrawals += r.amount;
             } else if ("income".equals(r.kind)) {
                 deposits += r.amount;
@@ -1087,22 +1195,23 @@ public class MoneyMateActivity extends Activity {
         summary.addView(range);
         LinearLayout numbers = new LinearLayout(this);
         numbers.setOrientation(LinearLayout.HORIZONTAL);
-        numbers.addView(kpi("Depositos", money(deposits), incomeColor), new LinearLayout.LayoutParams(0, -2, 1));
-        numbers.addView(kpi("Retiros", money(withdrawals), expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
-        numbers.addView(kpi("Balance", money(deposits - withdrawals), textColor), new LinearLayout.LayoutParams(0, -2, 1));
-        numbers.addView(kpi("Saldo", money(Math.abs(account.balance)), account.balance >= 0 ? incomeColor : expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
+        String code = safeCurrency(account.currency);
+        numbers.addView(kpi("Depositos", money(deposits, code), incomeColor), new LinearLayout.LayoutParams(0, -2, 1));
+        numbers.addView(kpi("Retiros", money(withdrawals, code), expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
+        numbers.addView(kpi("Balance", money(deposits - withdrawals, code), textColor), new LinearLayout.LayoutParams(0, -2, 1));
+        numbers.addView(kpi("Saldo", money(account.balance, code), account.balance >= 0 ? incomeColor : expenseColor), new LinearLayout.LayoutParams(0, -2, 1));
         summary.addView(numbers);
         content.addView(summary);
 
         if ("anual".equals(accountMode)) {
             TrendChartView trend = new TrendChartView(this);
-            trend.setRows(rows);
+            trend.setRows(accountFlowRows(rows, account.name));
             LinearLayout chart = compactPanel();
             chart.addView(text("Movimiento anual", 14, true, textColor));
             chart.addView(trend, new LinearLayout.LayoutParams(-1, dp(180)));
             content.addView(chart);
         } else if ("mensual".equals(accountMode)) {
-            renderMonthly(rows);
+            renderMonthly(accountFlowRows(rows, account.name), code);
         } else {
             renderTransactionRows(rows, false);
         }
@@ -1115,12 +1224,163 @@ public class MoneyMateActivity extends Activity {
         return null;
     }
 
-    private double groupTotal(List<MoneyDb.AccountTotal> accounts) {
-        double total = 0;
-        for (MoneyDb.AccountTotal account : accounts) {
-            if (account.includeTotal && !account.hidden) total += account.balance;
+    private void reconcileDialog(MoneyDb.AccountTotal account) {
+        LinearLayout form = actionList(16, 8);
+        EditText date = input("Fecha");
+        date.setText(today());
+        date.setFocusable(false);
+        date.setOnClickListener(v -> pickDate(date));
+        EditText actual = input("Saldo del extracto");
+        actual.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        EditText reason = input("Motivo del ajuste");
+        String code = safeCurrency(account.currency);
+        TextView expected = text("", 15, true, textColor);
+        TextView delta = text("", 15, true, actionColor);
+        Runnable compare = () -> {
+            double balance = db.balanceAt(account.name, date.getText().toString());
+            double observed = parseLedgerAmount(actual.getText().toString());
+            expected.setText(ui("Saldo calculado") + ": " + money(balance, code));
+            delta.setText(Double.isFinite(observed) && Double.isFinite(balance)
+                    ? ui("Diferencia") + ": " + money(LedgerRules.difference(observed, balance), code) : "");
+        };
+        date.addTextChangedListener(onTextChange(compare));
+        actual.addTextChangedListener(onTextChange(compare));
+        form.addView(text(account.name + " · " + code, 14, true, textColor));
+        form.addView(label("Fecha"));
+        form.addView(date);
+        form.addView(expected);
+        form.addView(actual);
+        form.addView(delta);
+        form.addView(reason);
+        compare.run();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(ui("Conciliar saldo"))
+                .setView(actionScroll(form)).setNegativeButton(ui("Cancelar"), null)
+                .setPositiveButton(ui("Registrar ajuste"), null).create();
+        dialog.show();
+        styleDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            double value = parseLedgerAmount(actual.getText().toString());
+            String why = reason.getText().toString().trim();
+            if (!Double.isFinite(value) || why.isEmpty()) {
+                if (!Double.isFinite(value)) actual.setError(ui("Ingresa un importe valido."));
+                if (why.isEmpty()) reason.setError(ui("Escribe el motivo del ajuste."));
+                return;
+            }
+            String at = date.getText().toString();
+            if (at.compareTo(today()) > 0 || !Double.isFinite(db.balanceAt(account.name, at))) {
+                toast("Selecciona una fecha no futura y una cuenta disponible.");
+                return;
+            }
+            double change = db.reconcile(account.name, at, nowTime(), value, why);
+            if (change != 0) markLocalDataChanged();
+            toast(change == 0 ? "El saldo coincide." : "Ajuste registrado.");
+            dialog.dismiss();
+            renderScreen();
+        });
+    }
+
+    private android.text.TextWatcher onTextChange(Runnable listener) {
+        return new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { listener.run(); }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        };
+    }
+
+    private double parseLedgerAmount(String value) {
+        try { return Double.parseDouble(value.trim().replace(',', '.')); }
+        catch (NumberFormatException ignored) { return Double.NaN; }
+    }
+
+    private void recurringDialog() {
+        LinearLayout list = actionList(16, 6);
+        AlertDialog[] holder = new AlertDialog[1];
+        addListAction(list, R.drawable.ic_menu_period, "Nuevo movimiento previsto",
+                v -> closeThen(holder, this::addRecurringDialog));
+        for (MoneyDb.Scheduled item : db.scheduled()) {
+            String subtitle = item.due() + " · " + item.account + " · " + money(item.amount, db.accountCurrency(item.account, currentCurrencyCode()));
+            list.addView(simpleLine(item.note, subtitle));
+            LinearLayout controls = new LinearLayout(this);
+            Button post = smallButton("Registrar", v -> {
+                if (!db.postSchedule(item, today(), nowTime())) {
+                    toast("No se pudo registrar este movimiento previsto.");
+                    return;
+                }
+                markLocalDataChanged();
+                holder[0].dismiss();
+                renderScreen();
+                recurringDialog();
+            });
+            post.setEnabled(item.due().compareTo(today()) <= 0);
+            controls.addView(post, new LinearLayout.LayoutParams(0, dp(44), 1));
+            controls.addView(smallButton("Cancelar plan", v -> {
+                AlertDialog confirm = new AlertDialog.Builder(this)
+                        .setTitle(ui("Cancelar plan")).setMessage(ui("Los movimientos ya registrados se conservan."))
+                        .setNegativeButton(ui("No"), null)
+                        .setPositiveButton(ui("Sí"), (d, w) -> {
+                            db.deleteSchedule(item.id);
+                            holder[0].dismiss();
+                            recurringDialog();
+                        }).create();
+                confirm.show();
+                styleDialog(confirm);
+            }), new LinearLayout.LayoutParams(0, dp(44), 1));
+            list.addView(controls);
         }
-        return total;
+        holder[0] = showActionDialog("Movimientos previstos", list);
+    }
+
+    private void addRecurringDialog() {
+        List<String> accounts = db.accounts(true);
+        if (accounts.isEmpty()) { toast("Crea una cuenta para registrar el movimiento."); return; }
+        LinearLayout form = actionList(16, 8);
+        Spinner account = spinner(accounts);
+        Spinner kind = spinner(labels("Gasto", "Ingreso"));
+        Spinner frequency = spinner(labels("Mensual", "Semanal"));
+        EditText start = input("Primera fecha");
+        start.setText(today());
+        start.setFocusable(false);
+        start.setOnClickListener(v -> pickDate(start));
+        EditText note = input("Nota obligatoria");
+        EditText amount = input("Importe");
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        form.addView(label("Cuenta"));
+        form.addView(account);
+        form.addView(label("Tipo de movimiento"));
+        form.addView(kind);
+        form.addView(label("Frecuencia"));
+        form.addView(frequency);
+        form.addView(label("Primera fecha"));
+        form.addView(start);
+        form.addView(note);
+        form.addView(amount);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(ui("Nuevo movimiento previsto"))
+                .setView(actionScroll(form)).setNegativeButton(ui("Cancelar"), null)
+                .setPositiveButton(ui("Guardar"), null).create();
+        dialog.show();
+        styleDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String title = note.getText().toString().trim();
+            double value = parseLedgerAmount(amount.getText().toString());
+            if (!Double.isFinite(value) || value <= 0 || title.isEmpty()) {
+                toast("Ingresa un importe valido y una nota.");
+                return;
+            }
+            db.addSchedule(account.getSelectedItem().toString(), kind.getSelectedItemPosition() == 0 ? "expense" : "income",
+                    value, title, start.getText().toString(), frequency.getSelectedItemPosition() == 0 ? "monthly" : "weekly");
+            dialog.dismiss();
+            recurringDialog();
+        });
+    }
+
+    private String groupTotalLabel(List<MoneyDb.AccountTotal> accounts) {
+        Map<String, Double> totals = new LinkedHashMap<>();
+        for (MoneyDb.AccountTotal account : accounts) {
+            if (account.includeTotal && !account.hidden) totals.merge(safeCurrency(account.currency), account.balance, Double::sum);
+        }
+        if (totals.size() != 1) return "";
+        Map.Entry<String, Double> total = totals.entrySet().iterator().next();
+        return money(total.getValue(), total.getKey());
     }
 
     private void sortAccounts(List<MoneyDb.AccountTotal> accounts) {
@@ -1195,14 +1455,14 @@ public class MoneyMateActivity extends Activity {
         renderScreen();
     }
 
-    private LinearLayout accountGroupHeader(String title, double total) {
+    private LinearLayout accountGroupHeader(String title, String total) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(2), dp(14), dp(2), dp(6));
         TextView label = text(title, 12, true, muted);
         row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView value = text(money(total), 12, true, muted);
+        TextView value = text(total, 12, true, muted);
         value.setGravity(Gravity.RIGHT);
         row.addView(value, new LinearLayout.LayoutParams(dp(132), -2));
         return row;
@@ -1295,6 +1555,36 @@ public class MoneyMateActivity extends Activity {
         String initialToAccountName = copyFrom == null ? "" : copyFrom.transferTo;
         Spinner account = accountSpinner(accountChoices);
         Spinner toAccount = accountSpinner(accountChoices);
+        EditText received = input("Importe recibido");
+        received.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        TextView amountLabel = label("Importe");
+        if (copyFrom != null && copyFrom.isTransfer()) received.setText(String.valueOf(copyFrom.amountReceived));
+        TextView receivedLabel = label("Importe recibido");
+        TextView rateLabel = text("", 12, false, muted);
+        Runnable updateExchange = () -> {
+            boolean transfer = type.getSelectedItemPosition() == 2;
+            String fromCode = db.accountCurrency(String.valueOf(account.getSelectedItem()), currentCurrencyCode());
+            String toCode = db.accountCurrency(String.valueOf(toAccount.getSelectedItem()), currentCurrencyCode());
+            boolean foreign = transfer && !fromCode.equals(toCode);
+            receivedLabel.setVisibility(foreign ? View.VISIBLE : View.GONE);
+            amountLabel.setText(ui("Importe") + " · " + fromCode);
+            received.setVisibility(foreign ? View.VISIBLE : View.GONE);
+            rateLabel.setVisibility(foreign ? View.VISIBLE : View.GONE);
+            receivedLabel.setText(ui("Importe recibido") + " · " + toCode);
+            double sent = parseLedgerAmount(amount.getText().toString());
+            double arrived = parseLedgerAmount(received.getText().toString());
+            rateLabel.setText(Double.isFinite(sent) && Double.isFinite(arrived) && sent > 0 && arrived > 0
+                    ? "1 " + fromCode + " = " + LedgerRules.rate(sent, arrived) + " " + toCode
+                    : fromCode + " → " + toCode);
+        };
+        AdapterView.OnItemSelectedListener exchangeSelection = new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { updateExchange.run(); }
+            @Override public void onNothingSelected(AdapterView<?> parent) { updateExchange.run(); }
+        };
+        account.setOnItemSelectedListener(exchangeSelection);
+        toAccount.setOnItemSelectedListener(exchangeSelection);
+        amount.addTextChangedListener(onTextChange(updateExchange));
+        received.addTextChangedListener(onTextChange(updateExchange));
         setSpinnerSelection(account, initialAccountName);
         setSpinnerSelection(toAccount, initialToAccountName);
         if (copyFrom == null && toAccount.getCount() > 1 && toAccount.getSelectedItem().toString().equals(account.getSelectedItem().toString())) {
@@ -1327,7 +1617,7 @@ public class MoneyMateActivity extends Activity {
         type.setVisibility(View.GONE);
         form.addView(type, new LinearLayout.LayoutParams(1, 1));
 
-        form.addView(label("Importe"));
+        form.addView(amountLabel);
         form.addView(amount);
         TextView dateTimeToggle = text("", 13, true, actionColor);
         dateTimeToggle.setPadding(dp(12), dp(10), dp(12), dp(10));
@@ -1365,6 +1655,9 @@ public class MoneyMateActivity extends Activity {
         form.addView(account);
         form.addView(toAccountLabel);
         form.addView(toAccount);
+        form.addView(receivedLabel);
+        form.addView(received);
+        form.addView(rateLabel);
         TextView noteLabel = label("Nota obligatoria");
         noteLabel.setTextColor(actionColor);
         form.addView(noteLabel);
@@ -1374,6 +1667,7 @@ public class MoneyMateActivity extends Activity {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 applyMovementType(position, typeButtons, accountLabel, toAccountLabel, toAccount, categoryLabel, category);
+                updateExchange.run();
             }
 
             @Override
@@ -1383,14 +1677,17 @@ public class MoneyMateActivity extends Activity {
         incomeType.setOnClickListener(v -> {
             type.setSelection(1);
             applyMovementType(1, typeButtons, accountLabel, toAccountLabel, toAccount, categoryLabel, category);
+            updateExchange.run();
         });
         expenseType.setOnClickListener(v -> {
             type.setSelection(0);
             applyMovementType(0, typeButtons, accountLabel, toAccountLabel, toAccount, categoryLabel, category);
+            updateExchange.run();
         });
         transferType.setOnClickListener(v -> {
             type.setSelection(2);
             applyMovementType(2, typeButtons, accountLabel, toAccountLabel, toAccount, categoryLabel, category);
+            updateExchange.run();
         });
         applyMovementType(0, typeButtons, accountLabel, toAccountLabel, toAccount, categoryLabel, category);
 
@@ -1406,6 +1703,7 @@ public class MoneyMateActivity extends Activity {
                 setSpinnerSelection(toAccount, copyFrom.transferTo);
             }
         }
+        updateExchange.run();
 
         Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1434,7 +1732,7 @@ public class MoneyMateActivity extends Activity {
         actions.setGravity(Gravity.CENTER_VERTICAL);
         actions.setPadding(dp(16), dp(8), dp(16), dp(12));
         Button save = actionWide("Guardar", v -> {
-            if (saveMovement(type, date, time, amount, account, toAccount, category, note, description, editMode ? copyFrom : null)) {
+            if (saveMovement(type, date, time, amount, received, account, toAccount, category, note, description, editMode ? copyFrom : null)) {
                 dialog.dismiss();
                 renderScreen();
             }
@@ -1442,8 +1740,9 @@ public class MoneyMateActivity extends Activity {
         actions.addView(save, new LinearLayout.LayoutParams(0, dp(52), editMode ? 1 : 3));
         if (!editMode) {
             Button keepGoing = smallButton("Continuar", v -> {
-                if (saveMovement(type, date, time, amount, account, toAccount, category, note, description, null)) {
+                if (saveMovement(type, date, time, amount, received, account, toAccount, category, note, description, null)) {
                     amount.setText("");
+                    received.setText("");
                     note.setText("");
                     description.setText("");
                     renderScreen();
@@ -1456,6 +1755,7 @@ public class MoneyMateActivity extends Activity {
         root.addView(actions, new LinearLayout.LayoutParams(-1, dp(72)));
         dialog.setContentView(root);
         dialog.show();
+        trackDialog(dialog);
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(rounded(bg, 0, 0, strokeColor));
@@ -1465,9 +1765,9 @@ public class MoneyMateActivity extends Activity {
         }
     }
 
-    private boolean saveMovement(Spinner type, EditText date, EditText time, EditText amount, Spinner account, Spinner toAccount, Spinner category, EditText note, EditText description, MoneyDb.Row editSource) {
-        double value = parse(amount.getText().toString());
-        if (value <= 0) {
+    private boolean saveMovement(Spinner type, EditText date, EditText time, EditText amount, EditText received, Spinner account, Spinner toAccount, Spinner category, EditText note, EditText description, MoneyDb.Row editSource) {
+        double value = parseLedgerAmount(amount.getText().toString());
+        if (!Double.isFinite(value) || value <= 0) {
             toast("Ingresa un importe valido.");
             return false;
         }
@@ -1498,10 +1798,16 @@ public class MoneyMateActivity extends Activity {
                 toast("Elige cuentas distintas.");
                 return false;
             }
+            boolean foreign = !db.accountCurrency(from, currentCurrencyCode()).equals(db.accountCurrency(to, currentCurrencyCode()));
+            double arrived = foreign ? parseLedgerAmount(received.getText().toString()) : value;
+            if (!Double.isFinite(arrived) || arrived <= 0) {
+                received.setError(ui("Ingresa un importe valido."));
+                return false;
+            }
             if (editSource != null) {
-                db.updateTransfer(editSource, d, t, from, to, value, n, desc);
+                db.updateTransfer(editSource, d, t, from, to, value, arrived, n, desc);
             } else {
-                db.addTransfer(d, t, from, to, value, n, desc);
+                db.addTransfer(d, t, from, to, value, arrived, n, desc);
             }
         } else {
             String kind = rule.kind;
@@ -1509,7 +1815,8 @@ public class MoneyMateActivity extends Activity {
                 if (editSource.isTransfer()) {
                     db.convertTransfer(editSource, d, t, account.getSelectedItem().toString(), movementCategory(category, kind), kind, value, n, desc);
                 } else {
-                    db.updateTransaction(editSource.id, d, t, account.getSelectedItem().toString(), movementCategory(category, kind), kind, value, n, desc);
+                    db.updateTransaction(editSource.id, d, t, account.getSelectedItem().toString(),
+                            MoneyDb.ADJUSTMENT.equals(editSource.category) ? MoneyDb.ADJUSTMENT : movementCategory(category, kind), kind, value, n, desc);
                 }
             } else {
                 db.addTransaction(d, t, account.getSelectedItem().toString(), movementCategory(category, kind), kind, value, n, desc);
@@ -1534,9 +1841,13 @@ public class MoneyMateActivity extends Activity {
         String body;
         if (r.isTransfer()) {
             String route = (r.transferFrom.isEmpty() ? r.account : r.transferFrom) + " → " + (r.transferTo.isEmpty() ? "Cuenta destino" : r.transferTo);
-            body = r.date + " " + r.time + "\nTransferencia\n" + route + "\n" + money(r.amount);
+            body = r.date + " " + r.time + "\nTransferencia\n" + route + "\n" + movementAmount(r);
+            if (!r.toCurrency.isEmpty() && !r.currency.equals(r.toCurrency) && r.amount > 0 && r.amountReceived > 0) {
+                body += "\n1 " + r.currency + " = " + LedgerRules.rate(r.amount, r.amountReceived) + " " + r.toCurrency;
+            }
         } else {
-            body = r.date + " " + r.time + "\n" + ("income".equals(r.kind) ? "Ingreso" : "Gasto") + "\n" + r.account + "\n" + money(r.amount);
+            body = r.date + " " + r.time + "\n" + ui(MoneyDb.ADJUSTMENT.equals(r.category) ? MoneyDb.ADJUSTMENT : "income".equals(r.kind) ? "Ingreso" : "Gasto")
+                    + "\n" + r.account + "\n" + movementAmount(r);
         }
         if (!r.note.isEmpty()) body += "\n\nNota: " + r.note;
         if (!r.description.isEmpty()) body += "\nDescripcion: " + r.description;
@@ -1578,7 +1889,7 @@ public class MoneyMateActivity extends Activity {
     private void confirmDeleteMovement(MoneyDb.Row row) {
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Eliminar movimiento")
-                .setMessage("¿Seguro que deseas borrar esta información?")
+                .setMessage(ui("Podrás restaurarlo desde Datos > Papelera."))
                 .setNegativeButton("No", null)
                 .setPositiveButton("Sí, eliminar", (d, w) -> {
                     db.deleteMovement(row);
@@ -1645,7 +1956,21 @@ public class MoneyMateActivity extends Activity {
                 .setView(form)
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Guardar", (d, w) -> {
-                    if (name.getText().toString().trim().isEmpty()) return;
+                    String enteredName = name.getText().toString().trim();
+                    if (enteredName.isEmpty()) return;
+                    String code = LedgerRules.currencyCode(currency.getText().toString());
+                    if (code == null) { toast("Ingresa un código de moneda válido (por ejemplo, PEN)."); return; }
+                    if (edit != null && !code.equals(safeCurrency(edit.currency)) && db.accountHasHistory(edit.name)) {
+                        toast("No se puede cambiar la moneda de una cuenta con historial.");
+                        return;
+                    }
+                    if (db.isTrashedAccount(enteredName)) { toast("Restaura primero la cuenta desde la papelera."); return; }
+                    for (MoneyDb.AccountOption existing : db.accountOptions()) {
+                        if ((edit == null || edit.id != existing.id) && enteredName.equalsIgnoreCase(existing.name)) {
+                            toast("Ya existe una cuenta con ese nombre.");
+                            return;
+                        }
+                    }
                     String selectedType = type.getSelectedItem().toString();
                     if ("Crear nuevo tipo...".equals(selectedType)) selectedType = newType.getText().toString().trim();
                     if (selectedType.isEmpty()) {
@@ -1654,9 +1979,9 @@ public class MoneyMateActivity extends Activity {
                     }
                     db.addAccountType(selectedType);
                     if (edit == null) {
-                        db.addAccount(name.getText().toString(), currency.getText().toString(), selectedType, parse(balance.getText().toString()), description.getText().toString(), includeTotal.isChecked(), hidden.isChecked());
+                        db.addAccount(enteredName, code, selectedType, parse(balance.getText().toString()), description.getText().toString(), includeTotal.isChecked(), hidden.isChecked());
                     } else {
-                        db.updateAccount(edit.id, edit.name, name.getText().toString(), currency.getText().toString(), selectedType, parse(balance.getText().toString()), description.getText().toString(), includeTotal.isChecked(), hidden.isChecked());
+                        db.updateAccount(edit.id, edit.name, enteredName, code, selectedType, parse(balance.getText().toString()), description.getText().toString(), includeTotal.isChecked(), hidden.isChecked());
                     }
                     markLocalDataChanged();
                     renderScreen();
@@ -2323,6 +2648,7 @@ public class MoneyMateActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         dialog.setContentView(root);
         dialog.show();
+        trackDialog(dialog);
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(rounded(bg, 0, 0, strokeColor));
@@ -2633,6 +2959,7 @@ public class MoneyMateActivity extends Activity {
         toast("Analizando archivo...");
         new Thread(() -> {
             MoneyDb previewDb = null;
+            File stagedFile = null;
             try {
                 deleteDatabase(IMPORT_PREVIEW_DB);
                 previewDb = new MoneyDb(this, IMPORT_PREVIEW_DB);
@@ -2646,16 +2973,27 @@ public class MoneyMateActivity extends Activity {
                     result = importer.importInto(uri, previewDb);
                 }
                 ImportPreview preview = ImportSafety.analyze(fileName, db, previewDb, 0);
-                MoneyDb.ImportBundle bundle = previewDb.exportImportBundle();
+                MoneyDb.ImportBundle bundle = result.nativeBackup ? null : previewDb.exportImportBundle();
+                if (result.nativeBackup) {
+                    stagedFile = File.createTempFile("ledger-import-", ".sqlite", getCacheDir());
+                    previewDb.copyDatabaseTo(stagedFile, this);
+                }
+                File nativeCopy = stagedFile;
                 previewDb.close();
                 previewDb = null;
                 deleteDatabase(IMPORT_PREVIEW_DB);
                 runOnUiThread(() -> {
                     importInProgress = false;
-                    showImportPreview(preview, bundle);
+                    if (isDestroyed()) {
+                        if (nativeCopy != null) nativeCopy.delete();
+                        return;
+                    }
+                    if (locked) afterUnlock = () -> showImportPreview(preview, bundle, nativeCopy);
+                    else showImportPreview(preview, bundle, nativeCopy);
                     if (content != null) renderScreen();
                 });
             } catch (Exception ex) {
+                if (stagedFile != null) stagedFile.delete();
                 if (previewDb != null) previewDb.close();
                 deleteDatabase(IMPORT_PREVIEW_DB);
                 runOnUiThread(() -> {
@@ -2667,7 +3005,7 @@ public class MoneyMateActivity extends Activity {
         }).start();
     }
 
-    private void showImportPreview(ImportPreview preview, MoneyDb.ImportBundle bundle) {
+    private void showImportPreview(ImportPreview preview, MoneyDb.ImportBundle bundle, File nativeCopy) {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(14), dp(4), dp(14), dp(4));
@@ -2678,8 +3016,10 @@ public class MoneyMateActivity extends Activity {
         if (!preview.getFirstDate().isEmpty()) {
             body.addView(previewMetric("Periodo", preview.getFirstDate() + "  →  " + preview.getLastDate()));
         }
-        body.addView(previewMetric("Ingresos", money(preview.getIncome(), preview.getCurrencyCode())));
-        body.addView(previewMetric("Gastos", money(preview.getExpense(), preview.getCurrencyCode())));
+        preview.getTotals().forEach((code, totals) -> {
+            body.addView(previewMetric("Ingresos", money(totals[0], code)));
+            body.addView(previewMetric("Gastos", money(totals[1], code)));
+        });
         if (preview.getDuplicatesRemoved() > 0) {
             body.addView(previewMetric("Duplicados omitidos", String.valueOf(preview.getDuplicatesRemoved())));
         }
@@ -2693,12 +3033,17 @@ public class MoneyMateActivity extends Activity {
         body.addView(replacement);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(body);
+        boolean[] applying = {false};
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Vista previa de importación")
                 .setView(scroll)
                 .setNegativeButton("Cancelar", null)
-                .setPositiveButton("Importar ahora", (d, w) -> applyImportBundle(preview, bundle))
+                .setPositiveButton("Importar ahora", (d, w) -> {
+                    applying[0] = true;
+                    applyImportBundle(preview, bundle, nativeCopy);
+                })
                 .create();
+        dialog.setOnDismissListener(d -> { if (!applying[0] && nativeCopy != null) nativeCopy.delete(); });
         dialog.show();
         styleDialog(dialog);
     }
@@ -2714,14 +3059,16 @@ public class MoneyMateActivity extends Activity {
         return row;
     }
 
-    private void applyImportBundle(ImportPreview preview, MoneyDb.ImportBundle bundle) {
+    private void applyImportBundle(ImportPreview preview, MoneyDb.ImportBundle bundle, File nativeCopy) {
         importInProgress = true;
         if (content != null) renderScreen();
         toast("Importando datos...");
         new Thread(() -> {
             File recovery = importRecoveryFile();
+            boolean recoveryReady = false;
             try {
                 db.copyDatabaseTo(recovery, this);
+                recoveryReady = true;
                 SharedPreferences.Editor recoveryPreferences = prefs.edit()
                         .putBoolean("last_import_had_currency", prefs.contains("currency_code"));
                 if (prefs.contains("currency_code")) {
@@ -2730,7 +3077,8 @@ public class MoneyMateActivity extends Activity {
                     recoveryPreferences.remove("last_import_currency");
                 }
                 recoveryPreferences.apply();
-                db.replaceFromImport(bundle.accounts, bundle.categories, bundle.transactions, bundle.accountTypes);
+                if (nativeCopy != null) db.restoreDatabaseFrom(nativeCopy, this);
+                else db.replaceFromImport(bundle.accounts, bundle.categories, bundle.transactions, bundle.accountTypes);
                 runOnUiThread(() -> {
                     if (!prefs.contains("currency_code")) prefs.edit().putString("currency_code", db.primaryCurrency()).apply();
                     prefs.edit()
@@ -2747,17 +3095,17 @@ public class MoneyMateActivity extends Activity {
                 });
             } catch (Exception ex) {
                 try {
-                    if (recovery.isFile()) db.restoreDatabaseFrom(recovery, this);
+                    if (recoveryReady) db.restoreDatabaseFrom(recovery, this);
                 } catch (Exception ignored) {
                 }
-                recovery.delete();
+                if (recoveryReady) recovery.delete();
                 prefs.edit().remove("last_import_had_currency").remove("last_import_currency").apply();
                 runOnUiThread(() -> {
                     importInProgress = false;
                     toast("No se pudo importar: " + ex.getMessage());
                     if (content != null) renderScreen();
                 });
-            }
+            } finally { if (nativeCopy != null) nativeCopy.delete(); }
         }).start();
     }
 
@@ -2827,20 +3175,28 @@ public class MoneyMateActivity extends Activity {
     }
 
     private void exportReport(Uri uri) {
-        try {
-            List<MoneyDb.Row> rows = db.transactionsForDisplay(pendingReportStart, pendingReportEnd);
-            if (pendingStatusReport) {
-                SpreadsheetExchange.exportStatusXlsx(this, uri, rows, currentCurrencyCode(), pendingReportTitle);
-            } else if ("xls".equals(pendingExportFormat)) {
-                SpreadsheetExchange.exportXls(this, uri, rows, currentCurrencyCode(), pendingReportTitle);
-            } else {
-                SpreadsheetExchange.exportXlsx(this, uri, rows, currentCurrencyCode(), pendingReportTitle);
+        String start = pendingReportStart, end = pendingReportEnd, code = currentCurrencyCode(), title = pendingReportTitle;
+        boolean status = pendingStatusReport, legacy = "xls".equals(pendingExportFormat);
+        pendingStatusReport = false;
+        reportWriter.submit(() -> {
+            try {
+                List<MoneyDb.Row> rows;
+                List<String[]> totals;
+                android.database.sqlite.SQLiteDatabase connection = db.getReadableDatabase();
+                connection.beginTransactionNonExclusive();
+                try {
+                    rows = db.transactionsForDisplay(start, end);
+                    totals = db.reportSummary(start, end);
+                    connection.setTransactionSuccessful();
+                } finally {
+                    connection.endTransaction();
+                }
+                SpreadsheetExchange.exportLedgerReport(this, uri, rows, code, title, status, legacy, totals);
+                runOnUiThread(() -> { if (!isDestroyed()) toast("Reporte generado: " + rows.size() + " transacciones"); });
+            } catch (Exception ex) {
+                runOnUiThread(() -> { if (!isDestroyed()) toast("No se pudo generar el reporte: " + ex.getMessage()); });
             }
-            toast("Reporte generado: " + rows.size() + " transacciones");
-            pendingStatusReport = false;
-        } catch (Exception ex) {
-            toast("No se pudo generar el reporte: " + ex.getMessage());
-        }
+        });
     }
 
     private String exportMime(String format) {
@@ -2855,8 +3211,9 @@ public class MoneyMateActivity extends Activity {
         List<ImportedAccount> accounts = new ArrayList<>();
         List<ImportedCategory> categories = new ArrayList<>();
         List<ImportedTxn> txns = new ArrayList<>();
+        Map<String, String> accountCodes = new LinkedHashMap<>();
         try (InputStream in = getContentResolver().openInputStream(uri);
-             BufferedReader reader = new BufferedReader(new InputStreamReader(in))) {
+             BufferedReader reader = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
             String header = reader.readLine();
             if (header == null) throw new IllegalArgumentException("CSV vacio.");
             List<String> headers = parseCsvLine(header);
@@ -2876,16 +3233,25 @@ public class MoneyMateActivity extends Activity {
                 String note = csvValue(cols, index, "note", "nota");
                 String description = csvValue(cols, index, "description", "descripcion", "descripción");
                 if (date.trim().isEmpty() || amount <= 0) continue;
+                String code = safeCurrency(csvValue(cols, index, "currency", "moneda"));
+                if (!account.trim().isEmpty()) accountCodes.putIfAbsent(account, code);
                 if (SpreadsheetExchange.isTransferKind(rawKind)) {
-                    txns.add(new ImportedTxn(date, time, account, "Transferencia", "expense", amount, note, description));
+                    String ref = java.util.UUID.randomUUID().toString();
+                    String receivedText = csvValue(cols, index, "amountreceived", "importerecibido");
+                    double received = receivedText.trim().isEmpty() ? amount : SpreadsheetExchange.parseAmount(receivedText);
+                    if (!Double.isFinite(received) || received <= 0) throw new IllegalArgumentException("Importe recibido inválido.");
+                    txns.add(new ImportedTxn(date, time, account, "Transferencia", "expense", amount, note, description, "", ref));
                     if (!category.trim().isEmpty() && !category.equals(account)) {
-                        txns.add(new ImportedTxn(date, time, category, "Transferencia", "income", amount, note, description));
+                        String targetCode = csvValue(cols, index, "tocurrency", "monedadestino");
+                        accountCodes.putIfAbsent(category, targetCode.trim().isEmpty() ? code : safeCurrency(targetCode));
+                        txns.add(new ImportedTxn(date, time, category, "Transferencia", "income", received, note, description, "", ref));
                     }
                 } else {
                     txns.add(new ImportedTxn(date, time, account, category, SpreadsheetExchange.normalizeKind(rawKind), amount, note, description));
                 }
             }
         }
+        accountCodes.forEach((name, code) -> accounts.add(new ImportedAccount(name, 0, code)));
         completeImportLists(accounts, categories, txns);
         target.replaceFromImport(accounts, categories, txns);
         return new ImportResult(accounts.size(), categories.size(), txns.size());
@@ -2893,12 +3259,16 @@ public class MoneyMateActivity extends Activity {
 
     private void exportCsv(Uri uri) throws Exception {
         try (OutputStream out = getContentResolver().openOutputStream(uri);
-             Writer writer = new OutputStreamWriter(out)) {
-            writer.write("date,time,account,category,kind,amount,note,description\n");
-            for (MoneyDb.Row r : db.allTransactions()) {
+             Writer writer = new OutputStreamWriter(out, java.nio.charset.StandardCharsets.UTF_8)) {
+            writer.write("date,time,account,category,kind,amount,note,description,currency,amountReceived,toCurrency,exchangeRate\n");
+            for (MoneyDb.Row r : db.transactionsForDisplay(null, null)) {
+                boolean pair = r.isTransfer() && !r.transferFrom.isEmpty() && !r.transferTo.isEmpty();
+                String kind = pair ? "transfer" : r.isTransfer() ? (r.transferFrom.isEmpty() ? "income" : "expense") : r.kind;
                 writer.write(csvCell(r.date) + "," + csvCell(r.time) + "," + csvCell(r.account) + "," +
-                        csvCell(r.category) + "," + csvCell(r.kind) + "," + csvCell(String.format(Locale.US, "%.2f", r.amount)) + "," +
-                        csvCell(r.note) + "," + csvCell(r.description) + "\n");
+                        csvCell(pair ? r.transferTo : r.category) + "," + csvCell(kind) + "," + csvCell(String.format(Locale.US, "%.2f", r.amount)) + "," +
+                        csvCell(r.note) + "," + csvCell(r.description) + "," + csvCell(safeCurrency(r.currency)) + "," +
+                        (pair ? String.format(Locale.US, "%.2f", r.amountReceived) : "") + "," + (pair ? csvCell(safeCurrency(r.toCurrency)) : "") + "," +
+                        (pair ? LedgerRules.rate(r.amount, r.amountReceived) : "") + "\n");
             }
         }
     }
@@ -2963,6 +3333,12 @@ public class MoneyMateActivity extends Activity {
             item.put("toAccount", transfer ? row.transferTo : "");
             item.put("category", row.isTransfer() ? "Transferencia" : row.category);
             item.put("amount", row.amount);
+            if (transfer) {
+                item.put("amountReceived", row.amountReceived);
+                if (!row.transferRef.isEmpty()) item.put("transferRef", row.transferRef);
+                if (!row.receivedId.isEmpty() && !row.receivedId.equals(row.syncId)) item.put("receivedId", row.receivedId);
+                if (row.amount > 0) item.put("exchangeRate", LedgerRules.rate(row.amount, row.amountReceived));
+            }
             item.put("note", row.note);
             item.put("description", row.description);
             transactions.put(item);
@@ -3022,6 +3398,7 @@ public class MoneyMateActivity extends Activity {
                 ));
             }
         }
+        Set<String> usedTransferRefs = new java.util.HashSet<>();
         for (int i = 0; i < transactionArray.length(); i++) {
             JSONObject transaction = transactionArray.getJSONObject(i);
             String kind = transaction.optString("kind", transaction.optString("tipo", ""));
@@ -3041,8 +3418,14 @@ public class MoneyMateActivity extends Activity {
                 if (toAccount.isEmpty() || account.equalsIgnoreCase(toAccount)) {
                     throw new IllegalArgumentException("Hay transferencias sin una cuenta de destino válida.");
                 }
-                txns.add(new ImportedTxn(date, time, account, "Transferencia", "expense", amount, note, description, syncId));
-                txns.add(new ImportedTxn(date, time, toAccount, "Transferencia", "income", amount, note, description, syncId));
+                double received = transaction.has("amountReceived") ? transaction.optDouble("amountReceived", Double.NaN) : Math.abs(amount);
+                if (!Double.isFinite(received) || received <= 0) throw new IllegalArgumentException("Hay importes de destino inválidos.");
+                String ref = transaction.optString("transferRef", "").trim();
+                if (ref.isEmpty()) ref = java.util.UUID.randomUUID().toString();
+                if (!usedTransferRefs.add(ref)) ref = java.util.UUID.randomUUID().toString();
+                String receivedId = transaction.optString("receivedId", "");
+                txns.add(new ImportedTxn(date, time, account, "Transferencia", "expense", amount, note, description, syncId, ref));
+                txns.add(new ImportedTxn(date, time, toAccount, "Transferencia", "income", received, note, description, receivedId, ref));
             } else {
                 txns.add(new ImportedTxn(date, time, account,
                         transaction.optString("category", transaction.optString("categoria", "Sin categoria")),
@@ -3223,7 +3606,7 @@ public class MoneyMateActivity extends Activity {
             }
             icon.setColorFilter(color);
 
-            String kind = ui(transfer ? "Transferencia" : (income ? "Ingreso" : "Gasto"));
+            String kind = ui(transfer ? "Transferencia" : MoneyDb.ADJUSTMENT.equals(row.category) ? MoneyDb.ADJUSTMENT : income ? "Ingreso" : "Gasto");
             String primary = row.note.trim().isEmpty() ? kind : row.note.trim();
             String account = transfer
                     ? (row.transferFrom.isEmpty() ? row.account : row.transferFrom) + " → " + (row.transferTo.isEmpty() ? ui("Cuenta destino") : row.transferTo)
@@ -3231,7 +3614,7 @@ public class MoneyMateActivity extends Activity {
             SpannableString meta = highlightedMeta(primary, kind + " · " + row.time + " · " + account, row.description);
             if (transfer) meta.setSpan(new ForegroundColorSpan(transferColor), 0, primary.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
             details.setText(meta);
-            amount.setText(money(row.amount));
+            amount.setText(movementAmount(row));
             amount.setTextColor(color);
         }
     }
@@ -3331,7 +3714,7 @@ public class MoneyMateActivity extends Activity {
         labels.addView(text(status, 11, false, muted));
         row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1.5f));
 
-        TextView balance = text(money(automatic ? 0 : a.balance), 13, true, automatic || a.balance >= 0 ? textColor : expenseColor);
+        TextView balance = text(money(automatic ? 0 : a.balance, safeCurrency(a.currency)), 13, true, automatic || a.balance >= 0 ? textColor : expenseColor);
         balance.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams balanceParams = new LinearLayout.LayoutParams(0, -2, 1);
         balanceParams.setMarginStart(dp(8));
@@ -3692,6 +4075,7 @@ public class MoneyMateActivity extends Activity {
     }
 
     private void styleDialog(AlertDialog dialog) {
+        trackDialog(dialog);
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(rounded(surface, 14, 1, strokeColor));
@@ -3707,6 +4091,98 @@ public class MoneyMateActivity extends Activity {
         styleDialogButton(dialog.getButton(AlertDialog.BUTTON_POSITIVE));
         styleDialogButton(dialog.getButton(AlertDialog.BUTTON_NEGATIVE));
         styleDialogButton(dialog.getButton(AlertDialog.BUTTON_NEUTRAL));
+    }
+
+    private void trackDialog(Dialog dialog) {
+        openDialogs.add(dialog);
+        Window window = dialog.getWindow();
+        if (window != null && protectWindow()) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    private boolean protectWindow() {
+        return prefs.getBoolean("device_lock", false) || (android.os.Build.VERSION.SDK_INT < 33 && prefs.getBoolean("hide_recents", true));
+    }
+
+    private void applyScreenPrivacy() {
+        int flag = android.view.WindowManager.LayoutParams.FLAG_SECURE;
+        if (protectWindow()) getWindow().addFlags(flag);
+        else getWindow().clearFlags(flag);
+        if (android.os.Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(!prefs.getBoolean("hide_recents", true));
+    }
+
+    private void privacyDialog() {
+        LinearLayout form = actionList(16, 8);
+        CheckBox lock = checkbox("Bloqueo biométrico o del dispositivo", prefs.getBoolean("device_lock", false));
+        CheckBox recents = checkbox("Ocultar datos en aplicaciones recientes", prefs.getBoolean("hide_recents", true));
+        form.addView(lock);
+        form.addView(recents);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(ui("Privacidad")).setView(form)
+                .setNegativeButton(ui("Cancelar"), null).setPositiveButton(ui("Guardar"), null).create();
+        dialog.show();
+        styleDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            android.app.KeyguardManager keys = getSystemService(android.app.KeyguardManager.class);
+            if (lock.isChecked() && (keys == null || !keys.isDeviceSecure())) {
+                toast("Configura primero un PIN, patrón o contraseña de pantalla en Android.");
+                return;
+            }
+            prefs.edit().putBoolean("device_lock", lock.isChecked()).putBoolean("hide_recents", recents.isChecked()).apply();
+            applyScreenPrivacy();
+            dialog.dismiss();
+        });
+    }
+
+    private void showLockScreen() {
+        LinearLayout gate = new LinearLayout(this);
+        gate.setBackgroundColor(bg);
+        gate.setGravity(Gravity.CENTER);
+        gate.setOrientation(LinearLayout.VERTICAL);
+        gate.setPadding(dp(24), dp(24), dp(24), dp(24));
+        gate.addView(text("Control Financiero", 24, true, textColor));
+        gate.addView(topAction("Desbloquear", view -> requestUnlock()));
+        setContentView(gate);
+    }
+
+    private void requestUnlock() {
+        if (!locked || authenticating) return;
+        android.app.KeyguardManager keys = getSystemService(android.app.KeyguardManager.class);
+        if (keys == null || !keys.isDeviceSecure()) {
+            toast("Configura el bloqueo de pantalla de Android para desbloquear la aplicación.");
+            return;
+        }
+        authenticating = true;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                android.hardware.biometrics.BiometricPrompt prompt = new android.hardware.biometrics.BiometricPrompt.Builder(this)
+                        .setTitle(ui("Desbloquear Control Financiero"))
+                        .setAllowedAuthenticators(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                | android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                        .build();
+                prompt.authenticate(new android.os.CancellationSignal(), getMainExecutor(), new android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                    @Override public void onAuthenticationSucceeded(android.hardware.biometrics.BiometricPrompt.AuthenticationResult result) {
+                        authenticating = false;
+                        finishUnlock();
+                    }
+                    @Override public void onAuthenticationError(int code, CharSequence error) { authenticating = false; }
+                });
+                return;
+            } catch (RuntimeException error) {
+                // Device credential confirmation remains available if the biometric service fails.
+            }
+        }
+        Intent confirm = keys.createConfirmDeviceCredentialIntent(ui("Desbloquear Control Financiero"), null);
+        if (confirm != null) startActivityForResult(confirm, UNLOCK_DEVICE);
+        else authenticating = false;
+    }
+
+    private void finishUnlock() {
+        if (isDestroyed()) return;
+        locked = false;
+        draw();
+        if (activityResumed) resumeSyncTimers();
+        Runnable pending = afterUnlock;
+        afterUnlock = null;
+        if (pending != null) pending.run();
     }
 
     private void styleDialogButton(Button button) {
@@ -4081,6 +4557,17 @@ public class MoneyMateActivity extends Activity {
         return String.format(Locale.US, "%s%,.2f", currencySymbol(currencyCode), value);
     }
 
+    private String safeCurrency(String code) {
+        String canonical = LedgerRules.currencyCode(code);
+        return canonical == null ? currentCurrencyCode() : canonical;
+    }
+
+    private String movementAmount(MoneyDb.Row row) {
+        String from = safeCurrency(row.currency);
+        if (!row.isTransfer() || row.toCurrency.isEmpty() || (from.equals(safeCurrency(row.toCurrency)) && row.amount == row.amountReceived)) return money(row.amount, from);
+        return money(row.amount, from) + "\n→ " + money(row.amountReceived, safeCurrency(row.toCurrency));
+    }
+
     private String currentCurrencyCode() {
         String saved = prefs == null ? null : prefs.getString("currency_code", null);
         if (saved != null && !saved.trim().isEmpty()) return saved;
@@ -4095,7 +4582,7 @@ public class MoneyMateActivity extends Activity {
         if ("CLP".equals(code)) return "CLP$ ";
         if ("ARS".equals(code)) return "AR$ ";
         if ("BRL".equals(code)) return "R$ ";
-        return "$";
+        return "USD".equals(code) ? "$" : code + " ";
     }
 
     private double parse(String value) {

@@ -33,6 +33,15 @@ final class MmbakImporter {
 
         SQLiteDatabase db = SQLiteDatabase.openDatabase(temp.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
         try {
+            if (isNativeBackup(db)) {
+                try (Cursor status = db.rawQuery("PRAGMA quick_check", null)) {
+                    if (!status.moveToFirst() || !"ok".equals(status.getString(0))) throw new IllegalArgumentException("El respaldo SQLite está dañado.");
+                }
+                db.close();
+                target.restoreDatabaseFrom(temp, context);
+                return new ImportResult(target.accountOptions().size(), target.categoryOptions("income").size()
+                        + target.categoryOptions("expense").size(), target.rawTransactionCount(), true);
+            }
             if (!readKnownMmbakModern(db, accounts, categories, txns)) {
                 for (String table : tables(db)) {
                     List<String> cols = columns(db, table);
@@ -43,7 +52,7 @@ final class MmbakImporter {
                 }
             }
         } finally {
-            db.close();
+            if (db.isOpen()) db.close();
             temp.delete();
         }
 
@@ -51,6 +60,17 @@ final class MmbakImporter {
         ensureCategoriesForTransactions(categories, txns);
         target.replaceFromImport(accounts, categories, txns);
         return new ImportResult(accounts.size(), categories.size(), txns.size());
+    }
+
+    static boolean isNativeBackup(SQLiteDatabase db) {
+        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('accounts','categories','transactions','budgets')", null)) {
+            if (!c.moveToFirst() || c.getInt(0) != 4 || db.getVersion() < 1) return false;
+        }
+        try (Cursor ignored = db.rawQuery("SELECT accounts.balance,transactions.note,budgets.month FROM accounts,transactions,budgets LIMIT 0", null)) {
+            return ignored.getColumnCount() == 3;
+        } catch (android.database.sqlite.SQLiteException ex) {
+            return false;
+        }
     }
 
     String displayName(Uri uri) {

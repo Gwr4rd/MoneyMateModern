@@ -79,17 +79,22 @@ final class SpreadsheetExchange {
             String note = cell(row, index, "nota", "note", "memo");
             String description = cell(row, index, "descripcion", "description");
             String rowCurrency = firstNonEmpty(cell(row, index, "moneda", "currency"), currency);
+            String toCurrency = firstNonEmpty(cell(row, index, "monedadestino", "tocurrency"), rowCurrency);
 
             if (isTransferKind(rawKind)) {
-                txns.add(new ImportedTxn(date, time, account, TRANSFER, "expense", amount, note, description));
+                String ref = java.util.UUID.randomUUID().toString();
+                String receivedText = cell(row, index, "importerecibido", "amountreceived");
+                double received = receivedText.isEmpty() ? amount : parseAmount(receivedText);
+                if (!Double.isFinite(received) || received <= 0) throw new IllegalArgumentException("Importe recibido inválido.");
+                txns.add(new ImportedTxn(date, time, account, TRANSFER, "expense", amount, note, description, "", ref));
                 if (!category.trim().isEmpty() && !account.equals(category)) {
-                    txns.add(new ImportedTxn(date, time, category, TRANSFER, "income", amount, note, description));
+                    txns.add(new ImportedTxn(date, time, category, TRANSFER, "income", received, note, description, "", ref));
                 }
             } else {
                 txns.add(new ImportedTxn(date, time, account, category, normalizeKind(rawKind), amount, note, description));
             }
             if (!containsAccount(accounts, account)) accounts.add(new ImportedAccount(account, 0, rowCurrency, typeFor(account), "", true, false));
-            if (isTransferKind(rawKind) && !"Sin categoria".equals(category) && !containsAccount(accounts, category)) accounts.add(new ImportedAccount(category, 0, rowCurrency, typeFor(category), "", true, false));
+            if (isTransferKind(rawKind) && !"Sin categoria".equals(category) && !containsAccount(accounts, category)) accounts.add(new ImportedAccount(category, 0, toCurrency, typeFor(category), "", true, false));
         }
 
         completeLists(accounts, categories, txns, currency);
@@ -98,38 +103,51 @@ final class SpreadsheetExchange {
     }
 
     static void exportXlsx(Context context, Uri uri, MoneyDb db, String currencyCode) throws Exception {
-        exportXlsx(context, uri, db.allTransactions(), currencyCode, "Registro Contable");
+        exportXlsx(context, uri, db.transactionsForDisplay(null, null), currencyCode, "Registro Contable");
     }
 
     static void exportXlsx(Context context, Uri uri, List<MoneyDb.Row> transactions, String currencyCode, String sheetTitle) throws Exception {
-        exportXlsx(context, uri, transactions, currencyCode, sheetTitle, false);
+        exportLedgerReport(context, uri, transactions, currencyCode, sheetTitle, false, false, null);
     }
 
     static void exportStatusXlsx(Context context, Uri uri, List<MoneyDb.Row> transactions, String currencyCode, String sheetTitle) throws Exception {
-        exportXlsx(context, uri, transactions, currencyCode, sheetTitle, true);
+        exportLedgerReport(context, uri, transactions, currencyCode, sheetTitle, true, false, null);
     }
 
-    private static void exportXlsx(Context context, Uri uri, List<MoneyDb.Row> transactions, String currencyCode, String sheetTitle, boolean expandTransfers) throws Exception {
+    static void exportLedgerReport(Context context, Uri uri, List<MoneyDb.Row> transactions, String currencyCode, String sheetTitle, boolean expandTransfers, boolean legacy, List<String[]> summary) throws Exception {
+        List<String[]> rows = movementRows(transactions, clean(currencyCode, "USD"), expandTransfers && !legacy);
         try (OutputStream raw = context.getContentResolver().openOutputStream(uri)) {
             if (raw == null) throw new IllegalArgumentException("No se pudo guardar el Excel.");
-            try (ZipOutputStream zip = new ZipOutputStream(raw)) {
-                writeEntry(zip, "[Content_Types].xml", contentTypesXml());
-                writeEntry(zip, "_rels/.rels", rootRelsXml());
-                writeEntry(zip, "xl/workbook.xml", workbookXml(sheetTitle));
-                writeEntry(zip, "xl/_rels/workbook.xml.rels", workbookRelsXml());
-                writeEntry(zip, "xl/styles.xml", stylesXml());
-                writeEntry(zip, "xl/worksheets/sheet1.xml", sheetXml(transactions, clean(currencyCode, "USD"), expandTransfers));
+            writeLedgerReport(raw, rows, sheetTitle, legacy, summary);
+        }
+    }
+
+    static void writeLedgerReport(OutputStream raw, List<String[]> rows, String sheetTitle, boolean legacy, List<String[]> summary) throws Exception {
+        if (legacy) {
+            try (Writer writer = new OutputStreamWriter(raw, StandardCharsets.UTF_8)) {
+                writer.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?><?mso-application progid=\"Excel.Sheet\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">");
+                writer.write(legacyTable(sheetTitle, rows, false));
+                if (summary != null) writer.write(legacyTable("Resumen por cuenta", summary, true));
+                writer.write("</Workbook>");
             }
+            return;
+        }
+        try (ZipOutputStream zip = new ZipOutputStream(raw)) {
+                writeEntry(zip, "[Content_Types].xml", contentTypesXml() .replace("</Types>", summary == null ? "</Types>" :
+                        "<Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"));
+                writeEntry(zip, "_rels/.rels", rootRelsXml());
+                writeEntry(zip, "xl/workbook.xml", workbookXml(sheetTitle).replace("</sheets>", summary == null ? "</sheets>" :
+                        "<sheet name=\"Resumen por cuenta\" sheetId=\"2\" r:id=\"rId3\"/></sheets>"));
+                writeEntry(zip, "xl/_rels/workbook.xml.rels", workbookRelsXml().replace("</Relationships>", summary == null ? "</Relationships>" :
+                        "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/></Relationships>"));
+                writeEntry(zip, "xl/styles.xml", stylesXml());
+                writeEntry(zip, "xl/worksheets/sheet1.xml", sheetXml(rows, false));
+                if (summary != null) writeEntry(zip, "xl/worksheets/sheet2.xml", sheetXml(summary, true));
         }
     }
 
     static void exportXls(Context context, Uri uri, List<MoneyDb.Row> transactions, String currencyCode, String reportTitle) throws Exception {
-        OutputStream raw = context.getContentResolver().openOutputStream(uri);
-        if (raw == null) throw new IllegalArgumentException("No se pudo guardar el Excel.");
-        try (OutputStream output = raw;
-             Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
-            writer.write(legacyWorkbookXml(transactions, clean(currencyCode, "USD"), reportTitle));
-        }
+        exportLedgerReport(context, uri, transactions, currencyCode, reportTitle, false, true, null);
     }
 
     static String normalizeKind(String value) {
@@ -361,23 +379,32 @@ final class SpreadsheetExchange {
         zip.closeEntry();
     }
 
-    private static String sheetXml(List<MoneyDb.Row> transactions, String currency, boolean expandTransfers) {
+    static List<String[]> movementRows(List<MoneyDb.Row> transactions, String currency, boolean expandTransfers) {
         List<String[]> rows = new ArrayList<>();
-        rows.add(new String[]{"Fecha", "Cuenta", "Categoría", "Subcategorías", "Nota", currency, "Ingreso/Gasto", "Descripción", "Importe", "Moneda"});
+        rows.add(new String[]{"Fecha", "Cuenta", "Categoría", "Subcategorías", "Nota", "Monto", "Ingreso/Gasto", "Descripción", "Importe", "Moneda", "Importe recibido", "Moneda destino", "Tipo de cambio"});
         for (MoneyDb.Row r : transactions) {
-            boolean unifiedTransfer = "transfer".equals(r.kind);
+            boolean unifiedTransfer = "transfer".equals(r.kind) && !r.transferFrom.isEmpty() && !r.transferTo.isEmpty();
             String date = r.date + "T" + clean(r.time, "00:00") + ":00";
             String amount = String.format(Locale.US, "%.2f", r.amount);
+            String originCode = clean(r.currency, currency);
+            String targetCode = clean(r.toCurrency, currency);
+            String received = String.format(Locale.US, "%.2f", r.amountReceived);
             if (unifiedTransfer && expandTransfers) {
-                rows.add(new String[]{date, r.transferFrom, TRANSFER, "", r.note, amount, "Gasto", r.description, amount, currency});
-                rows.add(new String[]{date, r.transferTo, TRANSFER, "", r.note, amount, "Ingreso", r.description, amount, currency});
+                rows.add(new String[]{date, r.transferFrom, TRANSFER, "", r.note, amount, "Gasto", r.description, amount, originCode});
+                rows.add(new String[]{date, r.transferTo, TRANSFER, "", r.note, received, "Ingreso", r.description, received, targetCode});
                 continue;
             }
-            String kind = unifiedTransfer ? "Transferencia" : (TRANSFER.equals(r.category) && "expense".equals(r.kind) ? "Dinero gastado" : ("income".equals(r.kind) ? "Ingreso" : "Gasto"));
+            String kind = unifiedTransfer ? "Transferencia" : ("income".equals(r.kind) || (r.isTransfer() && !r.transferTo.isEmpty()) ? "Ingreso" : "Gasto");
             String account = unifiedTransfer ? r.transferFrom : r.account;
             String category = unifiedTransfer ? r.transferTo : r.category;
-            rows.add(new String[]{date, account, category, "", r.note, amount, kind, r.description, amount, currency});
+            rows.add(new String[]{date, account, category, "", r.note, amount, kind, r.description, amount, originCode,
+                    unifiedTransfer ? received : "", unifiedTransfer ? targetCode : "",
+                    unifiedTransfer && r.amount > 0 ? LedgerRules.rate(r.amount, r.amountReceived) : ""});
         }
+        return rows;
+    }
+
+    private static String sheetXml(List<String[]> rows, boolean summary) {
         StringBuilder sb = new StringBuilder();
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
         sb.append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>");
@@ -386,9 +413,9 @@ final class SpreadsheetExchange {
             String[] row = rows.get(r);
             for (int c = 0; c < row.length; c++) {
                 String ref = columnName(c + 1) + (r + 1);
-                boolean numeric = r > 0 && (c == 5 || c == 8);
+                boolean numeric = r > 0 && numericColumn(c, summary);
                 String value = clean(row[c], "");
-                if (numeric) {
+                if (numeric && !value.isEmpty()) {
                     sb.append("<c r=\"").append(ref).append("\"><v>").append(xml(value)).append("</v></c>");
                 } else {
                     sb.append("<c r=\"").append(ref).append("\" t=\"inlineStr\"><is><t");
@@ -412,39 +439,23 @@ final class SpreadsheetExchange {
         return out.toString();
     }
 
-    private static String legacyWorkbookXml(List<MoneyDb.Row> transactions, String currency, String reportTitle) {
+    private static boolean numericColumn(int column, boolean summary) {
+        return summary ? column >= 4 : column == 5 || column == 8 || column == 10 || column == 12;
+    }
+
+    private static String legacyTable(String title, List<String[]> values, boolean summary) {
         StringBuilder sb = new StringBuilder();
-        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-        sb.append("<?mso-application progid=\"Excel.Sheet\"?>");
-        sb.append("<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" ");
-        sb.append("xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">");
-        sb.append("<Styles><Style ss:ID=\"Header\"><Font ss:Bold=\"1\"/><Interior ss:Color=\"#DFF4E8\" ss:Pattern=\"Solid\"/></Style>");
-        sb.append("<Style ss:ID=\"Money\"><NumberFormat ss:Format=\"0.00\"/></Style></Styles>");
-        sb.append("<Worksheet ss:Name=\"").append(xml(clean(reportTitle, "Reporte"))).append("\"><Table>");
-        String[] headers = {"Fecha", "Hora", "Tipo", "Cuenta origen", "Cuenta destino o categoria", "Nota", "Descripcion", "Importe", "Moneda"};
-        sb.append("<Row>");
-        for (String header : headers) {
-            sb.append("<Cell ss:StyleID=\"Header\"><Data ss:Type=\"String\">").append(xml(header)).append("</Data></Cell>");
-        }
-        sb.append("</Row>");
-        for (MoneyDb.Row row : transactions) {
-            boolean transfer = "transfer".equals(row.kind);
-            String type = transfer ? "Transferencia" : ("income".equals(row.kind) ? "Ingreso" : "Gasto");
-            String origin = transfer ? row.transferFrom : row.account;
-            String destination = transfer ? row.transferTo : row.category;
+        String name = clean(title, "Reporte");
+        sb.append("<Worksheet ss:Name=\"").append(xml(name.substring(0, Math.min(31, name.length())))).append("\"><Table>");
+        for (int i = 0; i < values.size(); i++) {
             sb.append("<Row>");
-            legacyCell(sb, row.date, "String", null);
-            legacyCell(sb, row.time, "String", null);
-            legacyCell(sb, type, "String", null);
-            legacyCell(sb, origin, "String", null);
-            legacyCell(sb, destination, "String", null);
-            legacyCell(sb, row.note, "String", null);
-            legacyCell(sb, row.description, "String", null);
-            legacyCell(sb, String.format(Locale.US, "%.2f", row.amount), "Number", "Money");
-            legacyCell(sb, currency, "String", null);
+            String[] row = values.get(i);
+            for (int col = 0; col < row.length; col++) {
+                legacyCell(sb, row[col], i > 0 && !row[col].isEmpty() && numericColumn(col, summary) ? "Number" : "String", null);
+            }
             sb.append("</Row>");
         }
-        sb.append("</Table></Worksheet></Workbook>");
+        sb.append("</Table></Worksheet>");
         return sb.toString();
     }
 

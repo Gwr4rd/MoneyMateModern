@@ -1,9 +1,109 @@
+const formatters = new Map();
+export const ADJUSTMENT = "Ajuste de conciliación";
+
+export function currencyCode(value, fallback = "PEN") {
+  const code = String(value || "").trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) ? code : fallback;
+}
+
 export function currency(value, code = "PEN") {
-  return new Intl.NumberFormat("es-PE", {
-    style: "currency",
-    currency: code,
-    minimumFractionDigits: 2,
-  }).format(value);
+  code = currencyCode(code);
+  if (!formatters.has(code)) formatters.set(code, new Intl.NumberFormat("es-PE", {
+    style: "currency", currency: code, minimumFractionDigits: 2,
+  }));
+  return formatters.get(code).format(value);
+}
+
+export const receivedAmount = (row) => Number(row.amountReceived ?? row.amount);
+export const accountCurrencyMap = (accounts, fallback) => new Map(
+  accounts.map((account) => [account.name, currencyCode(account.currency, fallback)]),
+);
+
+export function flowRowsByCurrency(transactions, accounts, fallback) {
+  const codes = accountCurrencyMap(accounts, fallback);
+  const groups = new Map();
+  const add = (row) => {
+    if (!row.account) return;
+    const code = codes.get(row.account) || fallback;
+    if (!groups.has(code)) groups.set(code, []);
+    groups.get(code).push(row);
+  };
+  for (const row of transactions) {
+    if (row.kind !== "transfer") add(row);
+    else {
+      add({ ...row, kind: "expense" });
+      add({ ...row, kind: "income", account: row.toAccount, amount: receivedAmount(row) });
+    }
+  }
+  return groups;
+}
+
+export function summariesByCurrency(transactions, accounts, fallback) {
+  const codes = accountCurrencyMap(accounts, fallback);
+  const groups = new Map();
+  for (const row of transactions) {
+    const code = codes.get(row.account) || fallback;
+    if (!groups.has(code)) groups.set(code, []);
+    groups.get(code).push(row);
+  }
+  if (!groups.size) groups.set(fallback, []);
+  return [...groups].map(([code, rows]) => [code, summary(rows)]);
+}
+
+export function reconcileAt(data, accountName, date, observed) {
+  const account = data.accounts.find((item) => item.name === accountName);
+  if (!account) return null;
+  let calculated = Number(account.balance) || 0;
+  for (const row of data.transactions) {
+    if (row.date > date) continue;
+    if (row.account === accountName) calculated += row.kind === "income" ? Number(row.amount) : -Number(row.amount);
+    if (row.kind === "transfer" && row.toAccount === accountName) calculated += receivedAmount(row);
+  }
+  const delta = observed - calculated;
+  const difference = Math.sign(delta) * Math.round((Math.abs(delta) + 1e-9) * 100) / 100;
+  return { calculated, difference };
+}
+
+export function recurringDate(schedule) {
+  const [year, month, day] = schedule.first.split("-").map(Number);
+  const date = new Date(year, month - 1, 1, 12);
+  if (schedule.frequency === "weekly") date.setDate(day + schedule.occurrence * 7);
+  else {
+    date.setMonth(date.getMonth() + schedule.occurrence, 1);
+    const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+    date.setDate(Math.min(day, lastDay));
+  }
+  return iso(date);
+}
+
+export function accountReportRows(data, range) {
+  const values = new Map(data.accounts.map((account) => [account.name, {
+    Cuenta: account.name, Moneda: currencyCode(account.currency, data.currency),
+    Desde: range.start || "", Hasta: range.end || "",
+    "Saldo inicial": Number(account.balance) || 0,
+    Ingresos: 0, Gastos: 0, "Transferencias enviadas": 0, "Transferencias recibidas": 0, "Ajustes netos": 0,
+  }]));
+  const add = (name, date, column, amount, sign = 1) => {
+    const item = values.get(name);
+    if (!item) return;
+    if (range.start && date < range.start) item["Saldo inicial"] += amount * sign;
+    else if (!range.end || date <= range.end) item[column] += column === "Ajustes netos" ? amount * sign : amount;
+  };
+  for (const row of data.transactions) {
+    const amount = Number(row.amount);
+    if (row.kind === "transfer") {
+      add(row.account, row.date, "Transferencias enviadas", amount, -1);
+      add(row.toAccount, row.date, "Transferencias recibidas", receivedAmount(row));
+    } else {
+      const incoming = row.kind === "income";
+      add(row.account, row.date, row.category === ADJUSTMENT ? "Ajustes netos" : incoming ? "Ingresos" : "Gastos", amount, incoming ? 1 : -1);
+    }
+  }
+  return [...values.values()].map((row) => ({
+    ...row,
+    "Saldo final": row["Saldo inicial"] + row.Ingresos - row.Gastos
+      - row["Transferencias enviadas"] + row["Transferencias recibidas"] + row["Ajustes netos"],
+  }));
 }
 
 export function rangeFor(scope, anchorValue, language = "es") {
@@ -67,6 +167,7 @@ export function filterTransactions(transactions, filters) {
       transaction.note,
       transaction.description,
       String(transaction.amount),
+      String(transaction.amountReceived ?? ""),
     ].join(" ").toLocaleLowerCase("es");
     return searchable.includes(query);
   });
@@ -103,7 +204,7 @@ export function statusSummary(transactions) {
   let expense = 0;
   for (const transaction of transactions) {
     const amount = Number(transaction.amount) || 0;
-    if (transaction.kind === "income" || transaction.kind === "transfer") income += amount;
+    if (transaction.kind === "income" || transaction.kind === "transfer") income += transaction.kind === "transfer" ? receivedAmount(transaction) : amount;
     if (transaction.kind === "expense" || transaction.kind === "transfer") expense += amount;
   }
   return { income, expense, balance: income - expense };
@@ -117,7 +218,7 @@ export function accountBalances(data) {
     if (transaction.kind === "expense") balances.set(transaction.account, (balances.get(transaction.account) || 0) - amount);
     if (transaction.kind === "transfer") {
       balances.set(transaction.account, (balances.get(transaction.account) || 0) - amount);
-      balances.set(transaction.toAccount, (balances.get(transaction.toAccount) || 0) + amount);
+      balances.set(transaction.toAccount, (balances.get(transaction.toAccount) || 0) + receivedAmount(transaction));
     }
   }
   return data.accounts.map((account) => ({ ...account, currentBalance: balances.get(account.name) || 0 }));
@@ -144,14 +245,15 @@ export function accountFlowTotals(transactions, kind) {
       account = kind === "income" ? transaction.toAccount : transaction.account;
     }
     if (!account) continue;
-    totals.set(account, (totals.get(account) || 0) + Number(transaction.amount));
+    const amount = transaction.kind === "transfer" && kind === "income" ? receivedAmount(transaction) : Number(transaction.amount);
+    totals.set(account, (totals.get(account) || 0) + amount);
   }
   return [...totals.entries()]
     .map(([label, value]) => ({ label, value }))
     .sort((left, right) => right.value - left.value || left.label.localeCompare(right.label));
 }
 
-export function reportRows(transactions) {
+export function reportRows(transactions, codes = new Map(), fallback = "PEN") {
   return transactions.map((transaction) => ({
     Fecha: transaction.date,
     Hora: transaction.time,
@@ -161,10 +263,14 @@ export function reportRows(transactions) {
     Nota: transaction.note,
     Descripcion: transaction.description,
     Importe: Number(transaction.amount),
+    Moneda: codes.get(transaction.account) || fallback,
+    "Importe recibido": transaction.kind === "transfer" ? receivedAmount(transaction) : undefined,
+    "Moneda destino": transaction.kind === "transfer" ? (codes.get(transaction.toAccount) || fallback) : undefined,
+    "Tipo de cambio": transaction.kind === "transfer" ? receivedAmount(transaction) / Number(transaction.amount) : undefined,
   }));
 }
 
-export function statusReportRows(transactions) {
+export function statusReportRows(transactions, codes = new Map(), fallback = "PEN") {
   return transactions.flatMap((transaction) => {
     if (transaction.kind !== "transfer") return [{
       Fecha: transaction.date,
@@ -175,6 +281,7 @@ export function statusReportRows(transactions) {
       Nota: transaction.note,
       Descripcion: transaction.description,
       Importe: Number(transaction.amount),
+      Moneda: codes.get(transaction.account) || fallback,
     }];
     const common = {
       Fecha: transaction.date,
@@ -185,8 +292,8 @@ export function statusReportRows(transactions) {
       Importe: Number(transaction.amount),
     };
     return [
-      { ...common, Tipo: "Gasto", Cuenta: transaction.account },
-      { ...common, Tipo: "Ingreso", Cuenta: transaction.toAccount },
+      { ...common, Tipo: "Gasto", Cuenta: transaction.account, Moneda: codes.get(transaction.account) || fallback },
+      { ...common, Tipo: "Ingreso", Cuenta: transaction.toAccount, Importe: receivedAmount(transaction), Moneda: codes.get(transaction.toAccount) || fallback },
     ];
   });
 }

@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import { getSupabaseConfig, isSupabaseConfigured, saveSupabaseConfig } from "../lib/supabase";
 import { SUPABASE_DASHBOARD_URL, SUPABASE_SQL } from "../lib/supabaseSetup";
-import { accountBalances, currency, today } from "../lib/finance";
+import { accountBalances, currency, currencyCode, reconcileAt, recurringDate, today } from "../lib/finance";
 import { prepareBackupImport } from "../lib/backup";
 import { t } from "../i18n";
 
@@ -84,12 +84,14 @@ export function MovementDialog({ data, initial = null, mode = "new", onClose, on
     toAccount: defaultToAccount,
     category: initial?.category || automaticCategory("expense"),
     amount: initial?.amount ?? "",
+    amountReceived: initial?.amountReceived ?? initial?.amount ?? "",
     note: initial?.note || "",
     description: initial?.description || "",
   });
   const previousNotes = useMemo(() => {
     const seen = new Set();
-    return data.transactions.reduce((notes, transaction) => {
+    const notes = [];
+    for (const transaction of data.transactions) {
       const note = transaction.note?.trim();
       const key = note?.toLocaleLowerCase("es");
       if (note && !seen.has(key)) {
@@ -97,8 +99,13 @@ export function MovementDialog({ data, initial = null, mode = "new", onClose, on
         notes.push(note);
       }
       return notes;
-    }, []);
+      if (notes.length === 500) break;
+    }
+    return notes;
   }, [data.transactions]);
+  const fromCode = currencyCode(availableAccounts.find(({ name }) => name === form.account)?.currency, data.currency);
+  const toCode = currencyCode(availableAccounts.find(({ name }) => name === form.toAccount)?.currency, data.currency);
+  const needsExchange = form.kind === "transfer" && fromCode !== toCode;
   const noteQuery = form.note.trim().toLocaleLowerCase("es");
   const noteSuggestions = noteQuery
     ? previousNotes
@@ -126,15 +133,21 @@ export function MovementDialog({ data, initial = null, mode = "new", onClose, on
       setNoteError(true);
       return;
     }
-    if (!Number(form.amount) || Number(form.amount) <= 0) return;
+    if (!Number.isFinite(Number(form.amount)) || Number(form.amount) <= 0) return;
     if (!form.account || !availableAccounts.some((account) => account.name === form.account)) return;
     if (form.kind === "transfer" && (!form.toAccount || !availableAccounts.some((account) => account.name === form.toAccount))) return;
     if (form.kind === "transfer" && form.account === form.toAccount) return;
+    const arrived = needsExchange ? Number(form.amountReceived) : Number(form.amount);
+    if (!Number.isFinite(arrived) || arrived <= 0) return;
     window.localStorage.setItem("moneymate-last-account", form.account);
     onSave({
       ...form,
       id: mode === "edit" ? initial.id : crypto.randomUUID(),
       amount: Number(form.amount),
+      amountReceived: form.kind === "transfer" ? arrived : undefined,
+      exchangeRate: form.kind === "transfer" ? arrived / Number(form.amount) : undefined,
+      transferRef: form.kind === "transfer" && mode === "edit" ? initial.transferRef : undefined,
+      receivedId: form.kind === "transfer" && mode === "edit" ? initial.receivedId : undefined,
       category: form.kind === "transfer" ? "Transferencia" : (form.category || automaticCategory(form.kind)),
       toAccount: form.kind === "transfer" ? form.toAccount : "",
     });
@@ -171,7 +184,7 @@ export function MovementDialog({ data, initial = null, mode = "new", onClose, on
             ))}
           </div>
         </fieldset>
-        <label className="amount-field">{t("Importe", language)}<input name="amount" type="number" min="0.01" step="0.01" value={form.amount} onChange={change} inputMode="decimal" autoFocus /></label>
+        <label className="amount-field">{t("Importe", language)} · {fromCode}<input name="amount" type="number" min="0.01" step="0.01" value={form.amount} onChange={change} inputMode="decimal" required autoFocus /></label>
         <details className="movement-more" open={mode === "edit" || mode === "copy"}>
           <summary>{t("Fecha y hora", language)} · {form.date} {form.time}</summary>
           <div className="form-pair compact-date-time">
@@ -191,6 +204,12 @@ export function MovementDialog({ data, initial = null, mode = "new", onClose, on
             <AccountSelect label="Cuenta" name="account" value={form.account} accounts={availableAccounts} onChange={change} language={language} />
           </div>
         )}
+        {needsExchange ? <>
+          <label>{t("Importe recibido", language)} · {toCode}<input name="amountReceived" type="number" min="0.01" step="0.01" value={form.amountReceived} onChange={change} inputMode="decimal" required /></label>
+          {Number(form.amount) > 0 && Number(form.amountReceived) > 0 ? <span>
+            1 {fromCode} = {Number((Number(form.amountReceived) / Number(form.amount)).toPrecision(10))} {toCode}
+          </span> : null}
+        </> : null}
         <label className={`note-field ${noteError ? "has-error" : ""}`}>{t("Nota obligatoria", language)}
           <span className="note-autocomplete">
             <input
@@ -243,6 +262,7 @@ export function AccountDialog({ account = null, accountTypes = [], currencyCode,
     type: account?.type || accountTypes[0] || "Cuentas de Banco",
     newType: "",
     balance: account?.balance ?? "",
+    currency: account?.currency || currencyCode,
     description: account?.description || "",
     includeTotal: account?.includeTotal !== false,
     hidden: account?.hidden || false,
@@ -253,12 +273,21 @@ export function AccountDialog({ account = null, accountTypes = [], currencyCode,
     const name = form.name.trim();
     const type = form.type === "__new__" ? form.newType.trim() : form.type;
     if (!name || !type) return;
+    const code = form.currency.trim().toUpperCase();
+    try {
+      if (typeof Intl.supportedValuesOf === "function" && code !== account?.currency && !Intl.supportedValuesOf("currency").includes(code)) {
+        window.alert(t("Ingresa un código de moneda válido (por ejemplo, PEN).", language));
+        return;
+      }
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
     onSave({
       ...form,
       name,
       type,
       balance: Number(form.balance) || 0,
-      currency: currencyCode,
+      currency: code,
       originalName: account?.name || "",
     });
   }
@@ -276,13 +305,85 @@ export function AccountDialog({ account = null, accountTypes = [], currencyCode,
         {form.type === "__new__" ? (
           <label>{t("Nuevo tipo", language)}<input value={form.newType} onChange={(event) => setForm({ ...form, newType: event.target.value })} /></label>
         ) : null}
-        <label>{t("Saldo inicial", language)} ({currencyCode})<input type="number" step="0.01" value={form.balance} onChange={(event) => setForm({ ...form, balance: event.target.value })} /></label>
+        <label>{t("Moneda", language)}<input required pattern="[A-Za-z]{3}" maxLength={3} value={form.currency} onChange={(event) => setForm({ ...form, currency: event.target.value })} /></label>
+        <label>{t("Saldo inicial", language)} ({form.currency})<input type="number" step="0.01" value={form.balance} onChange={(event) => setForm({ ...form, balance: event.target.value })} /></label>
         <label>{t("Descripcion", language)}<input value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label>
         <label className="check-field"><input type="checkbox" checked={form.includeTotal} onChange={(event) => setForm({ ...form, includeTotal: event.target.checked })} /> {t("Incluir en el total", language)}</label>
         <button className="dialog-primary" type="submit"><Save size={18} /> {t("Guardar", language)}</button>
       </form>
     </Modal>
   );
+}
+
+export function ReconcileDialog({ data, account, onClose, onReconcile, language }) {
+  const [date, setDate] = useState(today);
+  const [observed, setObserved] = useState("");
+  const [reason, setReason] = useState("");
+  const code = currencyCode(account.currency, data.currency);
+  const value = observed.trim() ? Number(observed) : NaN;
+  const comparison = useMemo(() => reconcileAt(data, account.name, date, value), [data, account.name, date, value]);
+  return <Modal title={t("Conciliar saldo", language)} onClose={onClose} language={language}>
+    <form className="movement-form" onSubmit={(event) => {
+      event.preventDefault();
+      if (date && date <= today() && Number.isFinite(value) && reason.trim()) onReconcile(account, date, value, reason.trim());
+    }}>
+      <strong>{account.name} · {code}</strong>
+      <label>{t("Fecha", language)}<input type="date" max={today()} value={date} required onChange={(event) => setDate(event.target.value)} /></label>
+      <strong>{t("Saldo calculado", language)}: {currency(comparison?.calculated, code)}</strong>
+      <label>{t("Saldo del extracto", language)}<input type="number" inputMode="decimal" step="0.01" value={observed} required onChange={(event) => setObserved(event.target.value)} /></label>
+      {Number.isFinite(value) && comparison ? <strong>{t("Diferencia", language)}: {currency(comparison.difference, code)}</strong> : null}
+      <label>{t("Motivo del ajuste", language)}<input value={reason} required onChange={(event) => setReason(event.target.value)} /></label>
+      <button className="dialog-primary" type="submit">{t("Registrar ajuste", language)}</button>
+    </form>
+  </Modal>;
+}
+
+export function TrashDialog({ entries, onClose, onRestore, language }) {
+  return <Modal title={t("Papelera", language)} onClose={onClose} language={language}>
+    <div className="dialog-action-list">
+      {entries.length === 0 ? <p>{t("No hay elementos en la papelera.", language)}</p> : entries.map(({ key, type, item }) =>
+        <button className="action-row" key={key} onClick={() => onRestore(key)}>
+          <RotateCcw size={19} /> <span><strong>{type === "account" ? item.name : item.note || item.account}</strong>
+            {type !== "account" ? <small>{item.date} · {item.account}{item.toAccount ? ` → ${item.toAccount}` : ""}</small> : null}</span>
+        </button>)}
+    </div>
+  </Modal>;
+}
+
+export function RecurringDialog({ plans, accounts, onClose, onAdd, onPost, onCancel, language }) {
+  const [editing, setEditing] = useState(false);
+  return <Modal title={t("Movimientos previstos", language)} onClose={onClose} language={language}>
+    {editing ? <form className="movement-form" onSubmit={(event) => {
+      event.preventDefault();
+      const form = Object.fromEntries(new FormData(event.currentTarget));
+      if (form.note.trim() && Number(form.amount) > 0 && Number.isFinite(Number(form.amount))) {
+        onAdd({ ...form, note: form.note.trim(), amount: Number(form.amount) });
+        setEditing(false);
+      }
+    }}>
+      <label>{t("Cuenta", language)}<select name="account" required>{accounts.map(({ name }) => <option key={name}>{name}</option>)}</select></label>
+      <label>{t("Tipo de movimiento", language)}<select name="kind"><option value="expense">{t("Gasto", language)}</option><option value="income">{t("Ingreso", language)}</option></select></label>
+      <label>{t("Frecuencia", language)}<select name="frequency"><option value="monthly">{t("Mensual", language)}</option><option value="weekly">{t("Semanal", language)}</option></select></label>
+      <label>{t("Primera fecha", language)}<input name="first" type="date" defaultValue={today()} required /></label>
+      <label>{t("Importe", language)}<input name="amount" type="number" min="0.01" step="0.01" required /></label>
+      <label>{t("Nota obligatoria", language)}<input name="note" required /></label>
+      <button className="dialog-primary" type="submit">{t("Guardar", language)}</button>
+    </form> : <div className="dialog-action-list">
+      <button className="action-row" disabled={!accounts.length} onClick={() => setEditing(true)}><ListPlus size={19} /> {t("Nuevo movimiento previsto", language)}</button>
+      {plans.map((plan) => {
+        const due = recurringDate(plan);
+        const account = accounts.find(({ name }) => name === plan.account);
+        return <div key={plan.key} className="planned-entry">
+          <strong>{plan.note}</strong>
+          <small>{due} · {plan.account} · {currency(plan.amount, account?.currency)}</small>
+          <div className="section-actions">
+            <button className="section-secondary" disabled={!account || due > today()} onClick={() => onPost(plan)}>{t("Registrar", language)}</button>
+            <button className="section-secondary" onClick={() => onCancel(plan)}>{t("Cancelar plan", language)}</button>
+          </div>
+        </div>;
+      })}
+    </div>}
+  </Modal>;
 }
 
 export function MetadataDialog({ accountTypes, onClose, onSaveType, onDeleteType, language }) {
@@ -341,7 +442,7 @@ export function CurrencyDialog({ value, onClose, onSave, language }) {
   return (
     <Modal title={t("Moneda y pais", language)} onClose={onClose} language={language}>
       <div className="currency-form">
-        <p>{t("La moneda elegida se aplicara a los totales, cuentas, movimientos y reportes.", language)}</p>
+        <p>{t("La moneda preferida se usa para cuentas nuevas; no cambia las existentes.", language)}</p>
         <div className="currency-options">
           {CURRENCIES.map(([code, country, symbol]) => (
             <button className={currencyCode === code ? "active" : ""} onClick={() => setCurrencyCode(code)} key={code}>
@@ -537,8 +638,10 @@ export function BackupDialog({ data, canUndo, onClose, onExport, onApply, onUndo
               <PreviewValue label={t("Movimientos", language)} value={preview.movements} />
               <PreviewValue label={t("Transferencias", language)} value={preview.transfers} />
               <PreviewValue label={t("Cuentas", language)} value={preview.accounts} />
-              <PreviewValue label={t("Ingresos", language)} value={currency(preview.income, preview.data.currency)} />
-              <PreviewValue label={t("Gastos", language)} value={currency(preview.expense, preview.data.currency)} />
+              {preview.totals.flatMap(([code, totals]) => [
+                <PreviewValue key={`income-${code}`} label={`${t("Ingresos", language)} · ${code}`} value={currency(totals.income, code)} />,
+                <PreviewValue key={`expense-${code}`} label={`${t("Gastos", language)} · ${code}`} value={currency(totals.expense, code)} />,
+              ])}
             </div>
             {preview.firstDate ? <p>{t("Periodo", language)}: <strong>{preview.firstDate} → {preview.lastDate}</strong></p> : null}
             {preview.warnings.map((warning) => <p className="backup-warning" key={warning}>{t(warning, language)}</p>)}

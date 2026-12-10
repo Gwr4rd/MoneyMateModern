@@ -43,7 +43,7 @@ public class MoneyDbTest {
     @Test public void editingAndDeletingTransferUpdatesBothSides() {
         db.addTransfer("2026-12-01", "11:00", "Banco", "Efectivo", 20, "Retiro", "");
         MoneyDb.Row transfer = db.transactionsForDisplay(null, null).get(0);
-        db.updateTransfer(transfer, "2026-12-02", "12:00", "Banco", "Efectivo", 35, "Editado", "");
+        db.updateTransfer(transfer, "2026-12-02", "12:00", "Banco", "Efectivo", 35, 35, "Editado", "");
         assertEquals(65, balance("Banco"), 0.001);
         assertEquals(45, balance("Efectivo"), 0.001);
         db.deleteMovement(db.transactionsForDisplay(null, null).get(0));

@@ -1,13 +1,13 @@
 {
   "name": "moneymate-modern-web",
   "private": true,
-  "version": "2.5.3",
+  "version": "2.6.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node scripts/verify-backup.mjs && node --test tests/*.test.mjs"
+    "test": "node scripts/verify-backup.mjs && node scripts/verify-ledger.mjs && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.55.0",

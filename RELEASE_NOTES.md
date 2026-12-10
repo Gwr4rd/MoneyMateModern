@@ -1,21 +1,23 @@
-# Control Financiero 2.5.3
+# Control Financiero 2.6.0
 
-Identifica las cuentas de un vistazo, sin confundir sus colores con los gastos.
+Conciliación de saldos, transferencias entre monedas y recuperación de movimientos en Android y web.
 
 ## Novedades
 
-- Los iconos de cada cuenta reciben automáticamente un acento de color en Android y en la web, con variantes para modo claro y oscuro.
-- Los gastos y los saldos negativos conservan el rojo; los saldos positivos usan el color de texto habitual.
-- Las cuentas con saldo cero siguen ocultándose automáticamente.
+- Concilia una cuenta con un extracto y registra la diferencia como un ajuste con fecha y motivo.
+- Las transferencias entre monedas conservan ambos importes y el tipo de cambio. Los totales y gráficos se agrupan por moneda.
+- La papelera recupera movimientos, transferencias completas y cuentas sin movimientos activos.
+- Los movimientos previstos semanales o mensuales no afectan el saldo hasta que confirmas su registro.
+- Los reportes incluyen un resumen por cuenta y periodo. En Android puedes activar el bloqueo biométrico o del dispositivo y ocultar los datos en recientes.
 
 ## Compatibilidad
 
-- Mantiene el identificador y el certificado de firma de `2.5.2` para actualizar sobre la instalación existente.
-- La sincronización usa la tabla existente de Supabase.
+- Mantiene el identificador y el certificado de firma de `2.5.3`. Los respaldos nativos conservan también la papelera y los planes.
+- No requiere cambiar la tabla de Supabase. Actualiza Android y web antes de sincronizar transferencias entre monedas: los clientes anteriores no conservan el importe recibido.
 
 ## Instalación
 
-Descarga `Control-Financiero-release-signed-v2.5.3.apk` e instálalo sobre la versión anterior.
+Descarga `Control-Financiero-2.6.0.apk` e instálalo sobre la versión anterior. Recomendamos guardar antes una copia nativa de tus datos.
 
 ## Requisitos
 

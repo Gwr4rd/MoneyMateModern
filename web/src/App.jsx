@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Plus } from "lucide-react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { CalendarClock, Plus } from "lucide-react";
 import { Header, MobileNav, SideNav } from "./components/AppChrome";
 import { AccountsPanel } from "./components/AccountsPanel";
 import {
@@ -10,8 +10,11 @@ import {
   MetadataDialog,
   LanguageDialog,
   MovementDialog,
+  ReconcileDialog,
+  RecurringDialog,
   ReportDialog,
   SyncDialog,
+  TrashDialog,
 } from "./components/Dialogs";
 import { Filters, TransactionPeriods } from "./components/Filters";
 import { StatusPanel } from "./components/StatusPanel";
@@ -21,12 +24,17 @@ import { APP_VERSION, seedData, STORAGE_KEY } from "./data";
 import { t } from "./i18n";
 import {
   accountBalances,
+  accountCurrencyMap,
+  accountReportRows,
+  ADJUSTMENT,
   filterTransactions,
   inRange,
   rangeFor,
+  reconcileAt,
+  recurringDate,
   reportRows,
   statusReportRows,
-  summary,
+  summariesByCurrency,
   today,
 } from "./lib/finance";
 import { IMPORT_UNDO_KEY, normalizeSnapshot, validateSnapshot } from "./lib/backup";
@@ -45,6 +53,7 @@ import {
 
 export default function App() {
   const [data, setData] = useState(loadData);
+  const [storageError, setStorageError] = useState(false);
   const [active, setActive] = useState("transactions");
   const [dark, setDark] = useState(() => localStorage.getItem("moneymate-theme") === "dark");
   const [language, setLanguage] = useState(() => localStorage.getItem("moneymate-language") || "es");
@@ -65,7 +74,13 @@ export default function App() {
   const localRevisionRef = useRef(0);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    if (data.unreadable) return;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      setStorageError(false);
+    } catch {
+      setStorageError(true);
+    }
   }, [data]);
 
   useEffect(() => {
@@ -95,7 +110,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!syncUser || syncRevision === 0 || syncConflict) return undefined;
+    if (!syncUser || syncRevision === 0 || syncConflict || data.unreadable) return undefined;
     const localRevision = localRevisionRef.current;
     window.clearTimeout(syncTimerRef.current);
     syncTimerRef.current = window.setTimeout(async () => {
@@ -105,7 +120,7 @@ export default function App() {
       }
       syncOperationRef.current = true;
       try {
-        const result = await uploadSnapshot(data, localStorage.getItem(SYNC_REMOTE_KEY) || "");
+        const result = await uploadSnapshot(portableData(data), localStorage.getItem(SYNC_REMOTE_KEY) || "");
         if (result?.updated_at) localStorage.setItem(SYNC_REMOTE_KEY, result.updated_at);
         if (localRevision === localRevisionRef.current) {
           localStorage.removeItem(SYNC_PENDING_KEY);
@@ -148,7 +163,7 @@ export default function App() {
           setSyncMessage("Ya existe una copia en Supabase. Elige qué copia conservar.");
         } else if (remote.updated_at && remote.updated_at !== previous) {
           validateSnapshot(remote.data);
-          setData(normalizeSnapshot(remote.data).data);
+          setData((current) => current.unreadable ? current : { ...current, ...normalizeSnapshot(remote.data).data });
           localStorage.setItem(SYNC_REMOTE_KEY, remote.updated_at);
           setSyncMessage("Cambios recientes recibidos desde Supabase.");
         }
@@ -170,12 +185,17 @@ export default function App() {
   }, [syncUser]);
 
   const range = useMemo(() => rangeFor(scope === "diario" ? "todo" : scope, filters.anchor, language), [scope, filters.anchor, language]);
+  const deferredQuery = useDeferredValue(filters.query);
   const visibleTransactions = useMemo(
-    () => filterTransactions(data.transactions, { ...filters, range }),
-    [data.transactions, filters, range],
+    () => filterTransactions(data.transactions, { query: deferredQuery, account: filters.account, range }),
+    [data.transactions, deferredQuery, filters.account, range],
   );
-  const summaryValue = useMemo(() => summary(scope === "todo" ? data.transactions : visibleTransactions), [scope, data.transactions, visibleTransactions]);
+  const summaryValues = useMemo(() => summariesByCurrency(scope === "todo" ? data.transactions : visibleTransactions, data.accounts, data.currency),
+    [scope, data.transactions, data.accounts, data.currency, visibleTransactions]);
   const accounts = useMemo(() => accountBalances(data), [data]);
+  const accountCodes = useMemo(() => accountCurrencyMap(data.accounts, data.currency), [data.accounts, data.currency]);
+  const trash = data.localTrash || [];
+  const plans = data.localPlans || [];
 
   function navigate(next) {
     setActive(next);
@@ -208,19 +228,86 @@ export default function App() {
   }
 
   function deleteMovement(transaction) {
-    if (!window.confirm(t("¿Eliminar este movimiento? Esta accion no se puede deshacer.", language))) return;
+    if (!window.confirm(t("¿Enviar este movimiento a la papelera?", language))) return;
+    const key = crypto.randomUUID();
     commitData((current) => ({
       ...current,
       transactions: current.transactions.filter((item) => item.id !== transaction.id),
+      localTrash: [{ key, type: "movement", item: transaction }, ...(current.localTrash || [])],
     }), false);
+  }
+
+  function reconcile(account, date, actual, reason) {
+    const values = reconcileAt(data, account.name, date, actual);
+    if (!values || !Number.isFinite(values.difference)) return;
+    if (!values.difference) {
+      window.alert(t("El saldo coincide.", language));
+      setDialog(null);
+      return;
+    }
+    saveMovement({ id: crypto.randomUUID(), date, time: new Date().toTimeString().slice(0, 5), kind: values.difference > 0 ? "income" : "expense",
+      account: account.name, toAccount: "", category: ADJUSTMENT, amount: Math.abs(values.difference), note: reason, description: "" });
+  }
+
+  function restoreTrash(key) {
+    const entry = trash.find((item) => item.key === key);
+    if (!entry) return;
+    const { item } = entry;
+    if (entry.type === "account" ? data.accounts.some((account) => canonicalName(account.name) === canonicalName(item.name)) :
+      data.transactions.some((row) => row.id === item.id) || !accountCodes.has(item.account) || (item.toAccount && !accountCodes.has(item.toAccount))) {
+      window.alert(t("No se pudo restaurar. Verifica las cuentas o si el elemento ya existe.", language));
+      return;
+    }
+    commitData((current) => ({
+      ...current,
+      accounts: entry.type === "account" ? [...current.accounts, item] : current.accounts,
+      accountTypes: entry.type === "account" ? [...new Set([...(current.accountTypes || []), item.type])] : current.accountTypes,
+      transactions: entry.type === "movement" ? [...current.transactions, item].sort(sortTransactions) : current.transactions,
+      localTrash: (current.localTrash || []).filter((value) => value.key !== key),
+    }), false);
+  }
+
+  function addPlan(plan) {
+    const item = { ...plan, key: crypto.randomUUID(), occurrence: 0 };
+    setData((current) => ({ ...current, localPlans: [...(current.localPlans || []), item] }));
+  }
+
+  function cancelPlan(plan) {
+    if (window.confirm(t("¿Cancelar este plan? Los movimientos ya registrados se conservan.", language))) {
+      setData((current) => ({ ...current, localPlans: (current.localPlans || []).filter((item) => item.key !== plan.key) }));
+    }
+  }
+
+  function postPlan(plan) {
+    const date = recurringDate(plan);
+    if (date > today() || !accountCodes.has(plan.account)) return;
+    const item = { id: `${plan.key}:${plan.occurrence}`, date, time: new Date().toTimeString().slice(0, 5),
+      kind: plan.kind, account: plan.account, toAccount: "", category: plan.kind === "income" ? "Ingreso" : "Gasto",
+      amount: plan.amount, note: plan.note, description: "" };
+    commitData((current) => {
+      if (!(current.localPlans || []).some((value) => value.key === plan.key && value.occurrence === plan.occurrence)) return current;
+      return { ...current,
+        localPlans: current.localPlans.map((value) => value.key === plan.key ? { ...value, occurrence: value.occurrence + 1 } : value),
+        transactions: current.transactions.some((value) => value.id === item.id) ? current.transactions : [...current.transactions, item].sort(sortTransactions),
+      };
+    }, false);
   }
 
   function saveAccount(account) {
     const originalName = account.originalName;
-    const canonical = (name) => name.trim().replace(/\s+/g, " ").toLocaleLowerCase("es");
-    const duplicate = data.accounts.some((item) => item.name !== originalName && canonical(item.name) === canonical(account.name));
+    const duplicate = data.accounts.some((item) => item.name !== originalName && canonicalName(item.name) === canonicalName(account.name));
     if (duplicate) {
       window.alert(t("Ya existe una cuenta con ese nombre.", language));
+      return;
+    }
+    if (trash.some((entry) => entry.type === "account" && canonicalName(entry.item.name) === canonicalName(account.name))) {
+      window.alert(t("Restaura primero la cuenta desde la papelera.", language));
+      return;
+    }
+    if (originalName && accountCodes.get(originalName) !== account.currency &&
+      (data.transactions.some((row) => hasAccount(row, originalName)) || plans.some((plan) => plan.account === originalName)
+        || trash.some((entry) => entry.type === "movement" && hasAccount(entry.item, originalName)))) {
+      window.alert(t("No se puede cambiar la moneda de una cuenta con historial.", language));
       return;
     }
     commitData((current) => {
@@ -238,7 +325,13 @@ export default function App() {
           }))
         : current.transactions;
       const accountTypes = [...new Set([...(current.accountTypes || []), clean.type])];
-      return { ...current, accountTypes, accounts, transactions };
+      const renamed = originalName && originalName !== clean.name;
+      const localPlans = renamed ? (current.localPlans || []).map((plan) => plan.account === originalName ? { ...plan, account: clean.name } : plan) : current.localPlans;
+      const localTrash = renamed ? (current.localTrash || []).map((entry) => entry.type === "account" ? entry : { ...entry,
+        item: { ...entry.item, account: entry.item.account === originalName ? clean.name : entry.item.account,
+          toAccount: entry.item.toAccount === originalName ? clean.name : entry.item.toAccount },
+      }) : current.localTrash;
+      return { ...current, accountTypes, accounts, transactions, localPlans, localTrash };
     });
   }
 
@@ -275,15 +368,22 @@ export default function App() {
   }
 
   function deleteAccount(account) {
-    if (data.transactions.some((item) => item.account === account.name || item.toAccount === account.name)) {
+    if (plans.some((plan) => plan.account === account.name)) {
+      window.alert(t("Cancela los movimientos previstos de esta cuenta antes de eliminarla.", language));
+      return;
+    }
+    if (data.transactions.some((item) => hasAccount(item, account.name))) {
       if (!account.hidden && window.confirm(t("Esta cuenta tiene movimientos. ¿Ocultarla y conservar su historial?", language))) toggleAccountHidden(account);
       else if (account.hidden) window.alert(t("No se puede eliminar una cuenta que tiene movimientos.", language));
       return;
     }
-    if (!window.confirm(`${t("Eliminar cuenta", language)} "${account.name}"? ${t("Los movimientos historicos conservaran su nombre.", language)}`)) return;
+    if (!window.confirm(`${t("Enviar a la papelera", language)}: ${account.name}?`)) return;
+    const { currentBalance, ...item } = account;
+    const key = crypto.randomUUID();
     commitData((current) => ({
       ...current,
       accounts: current.accounts.filter((item) => item.name !== account.name),
+      localTrash: [{ key, type: "account", item }, ...(current.localTrash || [])],
     }), false);
   }
 
@@ -291,7 +391,6 @@ export default function App() {
     commitData((current) => ({
       ...current,
       currency: currencyCode,
-      accounts: current.accounts.map((account) => ({ ...account, currency: currencyCode })),
     }));
   }
 
@@ -322,7 +421,7 @@ export default function App() {
     setSyncMessage("");
     syncOperationRef.current = true;
     try {
-      const result = await uploadSnapshot(data, syncConflict ? undefined : localStorage.getItem(SYNC_REMOTE_KEY) || "");
+      const result = await uploadSnapshot(portableData(data), syncConflict ? undefined : localStorage.getItem(SYNC_REMOTE_KEY) || "");
       if (result?.updated_at) localStorage.setItem(SYNC_REMOTE_KEY, result.updated_at);
       if (revision === localRevisionRef.current) localStorage.removeItem(SYNC_PENDING_KEY);
       localStorage.removeItem(SYNC_CONFLICT_KEY);
@@ -354,7 +453,7 @@ export default function App() {
       const remote = await downloadSnapshot();
       if (revision !== localRevisionRef.current) throw new Error("Hay cambios posteriores a la confirmación. Vuelve a descargar la copia.");
       validateSnapshot(remote.data);
-      setData(normalizeSnapshot(remote.data).data);
+      setData((current) => ({ ...current, ...normalizeSnapshot(remote.data).data }));
       if (remote.updated_at) localStorage.setItem(SYNC_REMOTE_KEY, remote.updated_at);
       localStorage.removeItem(SYNC_PENDING_KEY);
       localStorage.removeItem(SYNC_CONFLICT_KEY);
@@ -415,9 +514,10 @@ export default function App() {
     const reportRange = rangeFor(reportScope, anchor, language);
     const rows = data.transactions.filter((transaction) => inRange(transaction, reportRange));
     const XLSX = await import("xlsx");
-    const worksheet = XLSX.utils.json_to_sheet(reportRows(rows));
+    const worksheet = XLSX.utils.json_to_sheet(reportRows(rows, accountCodes, data.currency));
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Reporte");
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(accountReportRows(data, reportRange)), "Resumen por cuenta");
     const extension = format === "xls" ? "xls" : "xlsx";
     XLSX.writeFile(workbook, `moneymate_reporte_${reportScope}_${anchor}.${extension}`, {
       bookType: format === "xls" ? "biff8" : "xlsx",
@@ -429,14 +529,15 @@ export default function App() {
     const reportRange = rangeFor(reportScope, anchor, language);
     const rows = data.transactions.filter((transaction) => inRange(transaction, reportRange));
     const XLSX = await import("xlsx");
-    const worksheet = XLSX.utils.json_to_sheet(statusReportRows(rows));
+    const worksheet = XLSX.utils.json_to_sheet(statusReportRows(rows, accountCodes, data.currency));
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Estado");
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(accountReportRows(data, reportRange)), "Resumen por cuenta");
     XLSX.writeFile(workbook, `moneymate_estado_${reportScope}_${anchor}.xlsx`);
   }
 
   function exportBackup() {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(portableData(data), null, 2)], { type: "application/json" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = `control-financiero-${today()}.json`;
@@ -465,6 +566,8 @@ export default function App() {
     }
   }
 
+  if (data.unreadable) return <main className="empty-state" role="alert">{t("No se pudieron leer los datos locales. No se sobrescribió el respaldo del navegador.", language)}</main>;
+
   return (
     <div className="app-shell">
       <Header
@@ -478,6 +581,7 @@ export default function App() {
         onNew={() => setDialog("movement")}
         onReport={() => setDialog("report")}
         onData={() => setDialog("backup")}
+        onTrash={() => setDialog("trash")}
         onSync={() => { setSyncMessage(""); setDialog("sync"); }}
         onManage={() => { navigate("accounts"); setDialog("metadata"); }}
         onLanguage={() => setDialog("language")}
@@ -486,6 +590,7 @@ export default function App() {
       <div className="app-body">
         <SideNav active={active} onChange={navigate} language={language} />
         <main className="main-content">
+          {storageError ? <p role="alert">{t("No se pudieron guardar los cambios en este navegador. Exporta un respaldo.", language)}</p> : null}
           {syncUser && (syncConflict || localStorage.getItem(SYNC_PENDING_KEY) === "1") ? (
             <button type="button" className="sync-indicator" onClick={() => setDialog("sync")}>
               {t(syncConflict ? "Conflicto de sincronización" : "Sincronización pendiente", language)}
@@ -496,6 +601,7 @@ export default function App() {
               <h1 className="page-heading">{t("Transacciones", language)}</h1>
               <TransactionPeriods value={scope} onChange={setScope} language={language} />
               <button className="mobile-new" onClick={() => setDialog("movement")}><Plus size={20} /> {t("Nuevo movimiento", language)}</button>
+              <button className="section-secondary planned-button" onClick={() => setDialog("recurring")}><CalendarClock size={17} /> {t("Movimientos previstos", language)}</button>
               {scope !== "todo" ? <div ref={searchRef}>
                 <Filters
                   filters={filters}
@@ -508,12 +614,16 @@ export default function App() {
               </div> : null}
               {scope !== "diario" ? <div className="period-summary">
                 <h2>{range.label}</h2>
-                <Summary value={summaryValue} currencyCode={data.currency} language={language} />
+                {summaryValues.map(([code, value]) => <div key={code}>
+                  {summaryValues.length > 1 ? <h3>{code}</h3> : null}
+                  <Summary value={value} currencyCode={code} language={language} />
+                </div>)}
               </div> : null}
               {scope !== "todo" ? <TransactionList
-                key={JSON.stringify([scope, filters.account, filters.query, scope === "diario" ? "" : filters.anchor])}
+                key={JSON.stringify([scope, filters.account, deferredQuery, scope === "diario" ? "" : filters.anchor])}
                 transactions={visibleTransactions}
                 currencyCode={data.currency}
+                accountCodes={accountCodes}
                 onEdit={(transaction) => setDialog({ type: "movement", mode: "edit", item: transaction })}
                 onCopy={(transaction) => setDialog({ type: "movement", mode: "copy", item: transaction })}
                 onDelete={deleteMovement}
@@ -542,6 +652,7 @@ export default function App() {
               onAdd={() => setDialog({ type: "account" })}
               onManage={() => setDialog("metadata")}
               onEdit={(account) => setDialog({ type: "account", item: account })}
+              onReconcile={(account) => setDialog({ type: "reconcile", item: account })}
               onToggleHidden={toggleAccountHidden}
               onDelete={deleteAccount}
               onSelect={(account) => {
@@ -575,6 +686,9 @@ export default function App() {
           language={language}
         />
       ) : null}
+      {dialog?.type === "reconcile" ? <ReconcileDialog data={data} account={dialog.item} onReconcile={reconcile} onClose={() => setDialog(null)} language={language} /> : null}
+      {dialog === "recurring" ? <RecurringDialog plans={plans} accounts={accounts} onAdd={addPlan} onPost={postPlan} onCancel={cancelPlan} onClose={() => setDialog(null)} language={language} /> : null}
+      {dialog === "trash" ? <TrashDialog entries={trash} onRestore={restoreTrash} onClose={() => setDialog(null)} language={language} /> : null}
       {dialog === "metadata" ? (
         <MetadataDialog
           accountTypes={data.accountTypes}
@@ -622,10 +736,27 @@ export default function App() {
 function loadData() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    return saved?.version === 2 ? normalizeSnapshot(saved).data : seedData;
+    if (!saved) return seedData;
+    validateSnapshot(saved);
+    return { ...normalizeSnapshot(saved).data,
+      localTrash: Array.isArray(saved.localTrash) ? saved.localTrash : [],
+      localPlans: Array.isArray(saved.localPlans) ? saved.localPlans : [],
+    };
   } catch {
-    return seedData;
+    return { ...seedData, unreadable: true };
   }
+}
+
+function portableData({ localTrash, localPlans, unreadable, ...data }) {
+  return data;
+}
+
+function hasAccount(transaction, name) {
+  return transaction.account === name || transaction.toAccount === name;
+}
+
+function canonicalName(name) {
+  return name.trim().replace(/\s+/g, " ").toLocaleLowerCase("es");
 }
 
 function sortTransactions(left, right) {
@@ -633,7 +764,7 @@ function sortTransactions(left, right) {
 }
 
 function latestDate(transactions) {
-  return [...transactions].sort(sortTransactions)[0]?.date || today();
+  return transactions.reduce((last, row) => row.date > last ? row.date : last, "") || today();
 }
 
 function scopeLabel(scope) {

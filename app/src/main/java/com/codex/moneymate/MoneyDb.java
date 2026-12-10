@@ -19,10 +19,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.time.LocalDate;
 
 public final class MoneyDb extends SQLiteOpenHelper {
     static final String DB_NAME = "moneymate.sqlite";
-    private static final int VERSION = 9;
+    private static final int VERSION = 10;
+    private static final String MOVEMENT_COLUMNS = "id,date,time,account,category,kind,amount,note,description,transfer_ref,sync_id";
+    private static final String ACCOUNT_COLUMNS = "id,name,balance,currency,type,description,include_total,hidden";
+    static final String ADJUSTMENT = "Ajuste de conciliación";
     private final String databaseName;
 
     MoneyDb(Context context) {
@@ -42,6 +46,7 @@ public final class MoneyDb extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE transactions(id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, time TEXT NOT NULL DEFAULT '00:00', account TEXT NOT NULL, category TEXT NOT NULL, kind TEXT NOT NULL, amount REAL NOT NULL, note TEXT, description TEXT, transfer_ref TEXT, sync_id TEXT)");
         db.execSQL("CREATE TABLE budgets(id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, month TEXT NOT NULL, amount REAL NOT NULL)");
         seed(db);
+        createLedgerFeatures(db);
     }
 
     @Override
@@ -69,9 +74,6 @@ public final class MoneyDb extends SQLiteOpenHelper {
             addColumn(db, "transactions", "transfer_ref TEXT");
             backfillTransferRefs(db);
         }
-        if (oldVersion < 7) {
-            dedupeAccounts(db);
-        }
         if (oldVersion < 8) {
             ensureAccountTypes(db);
         }
@@ -79,6 +81,17 @@ public final class MoneyDb extends SQLiteOpenHelper {
             addColumn(db, "transactions", "sync_id TEXT");
             db.execSQL("UPDATE transactions SET sync_id=lower(hex(randomblob(16))) WHERE sync_id IS NULL");
         }
+        if (oldVersion < 10) createLedgerFeatures(db);
+    }
+
+    private void createLedgerFeatures(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE trashed_transactions AS SELECT " + MOVEMENT_COLUMNS + ",CAST(NULL AS TEXT) AS batch FROM transactions WHERE 0");
+        db.execSQL("CREATE TABLE trashed_accounts AS SELECT " + ACCOUNT_COLUMNS + " FROM accounts WHERE 0");
+        db.execSQL("CREATE TABLE recurring(id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, kind TEXT NOT NULL, amount REAL NOT NULL, note TEXT NOT NULL, first_date TEXT NOT NULL, frequency TEXT NOT NULL, occurrence INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("CREATE INDEX transactions_date_order ON transactions(date DESC,time DESC,id DESC)");
+        db.execSQL("CREATE INDEX transactions_account_date ON transactions(account,date)");
+        db.execSQL("CREATE INDEX transactions_transfer_ref ON transactions(transfer_ref)");
+        db.execSQL("CREATE INDEX accounts_name ON accounts(name)");
     }
 
     void seed(SQLiteDatabase db) {
@@ -224,7 +237,7 @@ public final class MoneyDb extends SQLiteOpenHelper {
 
     List<String> recentNotes() {
         Map<String, String> unique = new LinkedHashMap<>();
-        for (Row row : rawTransactions(null, null, 0)) {
+        for (Row row : rawTransactions(null, null, 2000)) {
             String note = row.note == null ? "" : row.note.trim();
             if (note.isEmpty()) continue;
             String key = note.toLowerCase(Locale.ROOT);
@@ -240,7 +253,7 @@ public final class MoneyDb extends SQLiteOpenHelper {
 
     List<Row> transactionsForDisplayAccount(String account, String startDate, String endDate) {
         List<Row> out = new ArrayList<>();
-        for (Row row : transactionsForDisplay(startDate, endDate)) {
+        for (Row row : collapseTransfers(rawTransactions(startDate, endDate, 0, account))) {
             if (row.isTransfer()) {
                 if (account.equals(row.transferFrom) || account.equals(row.transferTo)) out.add(row);
             } else if (account.equals(row.account)) {
@@ -250,21 +263,65 @@ public final class MoneyDb extends SQLiteOpenHelper {
         return out;
     }
 
+    String accountCurrency(String name, String fallback) {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT currency FROM accounts WHERE name=? ORDER BY id LIMIT 1", new String[]{name})) {
+            if (!c.moveToFirst()) return fallback;
+            String code = LedgerRules.currencyCode(c.getString(0));
+            return code == null ? fallback : code;
+        }
+    }
+
+    List<String[]> reportSummary(String start, String end) {
+        List<String[]> rows = new ArrayList<>();
+        rows.add(new String[]{"Cuenta", "Moneda", "Desde", "Hasta", "Saldo inicial", "Ingresos", "Gastos", "Transferencias enviadas", "Transferencias recibidas", "Ajustes netos", "Saldo final"});
+        Map<String, double[]> totals = new LinkedHashMap<>();
+        for (Row row : rawTransactions(start, end, 0)) {
+            double[] values = totals.computeIfAbsent(row.account, name -> new double[5]);
+            boolean income = "income".equals(row.kind);
+            if (row.isTransferPart()) values[income ? 3 : 2] += row.amount;
+            else if (ADJUSTMENT.equals(row.category)) values[4] += income ? row.amount : -row.amount;
+            else values[income ? 0 : 1] += row.amount;
+        }
+        String before = start == null ? null : LocalDate.parse(start).minusDays(1).toString();
+        for (AccountTotal account : accountTotals()) {
+            double opening = before == null ? account.balance - account.income + account.expense : balanceAt(account.name, before);
+            double[] values = totals.getOrDefault(account.name, new double[5]);
+            rows.add(new String[]{account.name, account.currency, start == null ? "" : start, end == null ? "" : end,
+                    decimal(opening), decimal(values[0]), decimal(values[1]), decimal(values[2]), decimal(values[3]), decimal(values[4]),
+                    decimal(opening + values[0] - values[1] - values[2] + values[3] + values[4])});
+        }
+        return rows;
+    }
+
+    private String decimal(double value) {
+        return String.format(Locale.US, "%.2f", value == 0 ? 0 : value);
+    }
+
     private List<Row> rawTransactions(String startDate, String endDate, int limit) {
+        return rawTransactions(startDate, endDate, limit, null);
+    }
+
+    private List<Row> rawTransactions(String startDate, String endDate, int limit, String account) {
         SQLiteDatabase db = getReadableDatabase();
         List<Row> rows = new ArrayList<>();
-        String sql = "SELECT id,date,COALESCE(time,'00:00'),account,category,kind,amount,COALESCE(note,''),COALESCE(description,''),COALESCE(transfer_ref,''),COALESCE(sync_id,'') FROM transactions";
+        String sql = "SELECT t.id,t.date,COALESCE(t.time,'00:00'),t.account,t.category,t.kind,t.amount,COALESCE(t.note,''),COALESCE(t.description,''),COALESCE(t.transfer_ref,''),COALESCE(t.sync_id,''),COALESCE(a.currency,'') FROM transactions t LEFT JOIN accounts a ON a.id=(SELECT MIN(id) FROM accounts WHERE name=t.account)";
         List<String> args = new ArrayList<>();
+        sql += " WHERE 1=1";
         if (startDate != null && endDate != null) {
-            sql += " WHERE date>=? AND date<=?";
+            sql += " AND t.date>=? AND t.date<=?";
             args.add(startDate);
             args.add(endDate);
         }
-        sql += " ORDER BY date DESC,time DESC,id DESC";
+        if (account != null) {
+            sql += " AND (t.account=? OR t.transfer_ref IN (SELECT transfer_ref FROM transactions WHERE account=? AND transfer_ref<>''))";
+            args.add(account);
+            args.add(account);
+        }
+        sql += " ORDER BY t.date DESC,t.time DESC,t.id DESC";
         if (limit > 0) sql += " LIMIT " + limit;
         try (Cursor c = db.rawQuery(sql, args.toArray(new String[0]))) {
             while (c.moveToNext()) {
-                rows.add(new Row(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), c.getDouble(6), c.getString(7), c.getString(8), c.getString(9), c.getString(10)));
+                rows.add(new Row(c.getLong(0), -1, c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), c.getDouble(6), c.getString(7), c.getString(8), c.getString(9), "", "", c.getString(10), c.getDouble(6), c.getString(11), ""));
             }
         }
         return rows;
@@ -420,12 +477,16 @@ public final class MoneyDb extends SQLiteOpenHelper {
     }
 
     void addTransfer(String date, String time, String from, String to, double amount, String note, String description) {
+        addTransfer(date, time, from, to, amount, amount, note, description);
+    }
+
+    void addTransfer(String date, String time, String from, String to, double amount, double received, String note, String description) {
         SQLiteDatabase db = getWritableDatabase();
         String ref = UUID.randomUUID().toString();
         db.beginTransaction();
         try {
             insertTransaction(db, date, time, from, "Transferencia", "expense", amount, note, description, ref);
-            insertTransaction(db, date, time, to, "Transferencia", "income", amount, note, description, ref);
+            insertTransaction(db, date, time, to, "Transferencia", "income", received, note, description, ref);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -443,24 +504,29 @@ public final class MoneyDb extends SQLiteOpenHelper {
         getWritableDatabase().delete("transactions", "id=?", new String[]{String.valueOf(id)});
     }
 
-    void updateTransfer(Row row, String date, String time, String from, String to, double amount, String note, String description) {
+    void updateTransfer(Row row, String date, String time, String from, String to, double amount, double received, String note, String description) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            if (!row.transferRef.isEmpty() && row.linkedId > 0) {
-                db.execSQL("UPDATE transactions SET date=?,time=?,account=?,amount=?,note=?,description=? WHERE transfer_ref=? AND kind='expense'",
-                        new Object[]{date, time, from, amount, note, description, row.transferRef});
-                db.execSQL("UPDATE transactions SET date=?,time=?,account=?,amount=?,note=?,description=? WHERE transfer_ref=? AND kind='income'",
-                        new Object[]{date, time, to, amount, note, description, row.transferRef});
+            if (!row.isTransfer()) {
+                String ref = UUID.randomUUID().toString();
+                db.execSQL("UPDATE transactions SET date=?,time=?,account=?,category='Transferencia',kind='expense',amount=?,note=?,description=?,transfer_ref=? WHERE id=?",
+                        new Object[]{date, time, from, amount, note, description, ref, row.id});
+                insertTransaction(db, date, time, to, "Transferencia", "income", received, note, description, ref);
+            } else if (!row.transferRef.isEmpty() && row.linkedId > 0) {
+                db.execSQL("UPDATE transactions SET date=?,time=?,account=?,amount=?,note=?,description=? WHERE id=?",
+                        new Object[]{date, time, from, amount, note, description, row.id});
+                db.execSQL("UPDATE transactions SET date=?,time=?,account=?,amount=?,note=?,description=? WHERE id=?",
+                        new Object[]{date, time, to, received, note, description, row.linkedId});
             } else {
                 String ref = UUID.randomUUID().toString();
                 db.execSQL("UPDATE transactions SET date=?,time=?,account=?,category='Transferencia',kind='expense',amount=?,note=?,description=?,transfer_ref=? WHERE id=?",
                         new Object[]{date, time, from, amount, note, description, ref, row.id});
                 if (row.linkedId > 0) {
                     db.execSQL("UPDATE transactions SET date=?,time=?,account=?,category='Transferencia',kind='income',amount=?,note=?,description=?,transfer_ref=? WHERE id=?",
-                            new Object[]{date, time, to, amount, note, description, ref, row.linkedId});
+                            new Object[]{date, time, to, received, note, description, ref, row.linkedId});
                 } else {
-                    insertTransaction(db, date, time, to, "Transferencia", "income", amount, note, description, ref);
+                    insertTransaction(db, date, time, to, "Transferencia", "income", received, note, description, ref);
                 }
             }
             db.setTransactionSuccessful();
@@ -471,12 +537,16 @@ public final class MoneyDb extends SQLiteOpenHelper {
 
     void deleteMovement(Row row) {
         SQLiteDatabase db = getWritableDatabase();
-        if (row.isTransfer() && !row.transferRef.isEmpty()) {
-            db.delete("transactions", "transfer_ref=?", new String[]{row.transferRef});
-            return;
+        String[] ids = {String.valueOf(row.id), String.valueOf(row.linkedId)};
+        db.beginTransaction();
+        try {
+            db.execSQL("INSERT INTO trashed_transactions SELECT " + MOVEMENT_COLUMNS + ",? FROM transactions WHERE id IN (?,?)",
+                    new Object[]{UUID.randomUUID().toString(), ids[0], ids[1]});
+            db.delete("transactions", "id IN (?,?)", ids);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
         }
-        db.delete("transactions", "id=?", new String[]{String.valueOf(row.id)});
-        if (row.linkedId > 0) db.delete("transactions", "id=?", new String[]{String.valueOf(row.linkedId)});
     }
 
     void convertTransfer(Row row, String date, String time, String account, String category, String kind,
@@ -484,8 +554,9 @@ public final class MoneyDb extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            deleteMovement(row);
-            insertTransaction(db, date, time, account, category, kind, amount, note, description, null, row.syncId);
+            db.delete("transactions", "id=?", new String[]{String.valueOf(row.linkedId)});
+            db.execSQL("UPDATE transactions SET date=?,time=?,account=?,category=?,kind=?,amount=?,note=?,description=?,transfer_ref=NULL WHERE id=?",
+                    new Object[]{date, time, account, category, kind, amount, note, description, row.id});
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -519,6 +590,8 @@ public final class MoneyDb extends SQLiteOpenHelper {
                     new Object[]{newName, currency, normalizedType, balance, description, includeTotal ? 1 : 0, hidden ? 1 : 0, id});
             if (!oldName.equals(newName)) {
                 db.execSQL("UPDATE transactions SET account=? WHERE account=?", new Object[]{newName, oldName});
+                db.execSQL("UPDATE trashed_transactions SET account=? WHERE account=?", new Object[]{newName, oldName});
+                db.execSQL("UPDATE recurring SET account=? WHERE account=?", new Object[]{newName, oldName});
             }
             db.setTransactionSuccessful();
         } finally {
@@ -528,9 +601,153 @@ public final class MoneyDb extends SQLiteOpenHelper {
 
     boolean deleteAccount(long id, String name) {
         SQLiteDatabase db = getWritableDatabase();
-        if (hasTransactionsFor("account", name)) return false;
-        db.delete("accounts", "id=?", new String[]{String.valueOf(id)});
-        return true;
+        db.beginTransaction();
+        try {
+            if (hasTransactionsFor("account", name) || exists(db, "SELECT 1 FROM recurring WHERE account=?", name)) return false;
+            db.execSQL("INSERT INTO trashed_accounts SELECT " + ACCOUNT_COLUMNS + " FROM accounts WHERE id=?", new Object[]{id});
+            boolean deleted = db.delete("accounts", "id=?", new String[]{String.valueOf(id)}) == 1;
+            db.setTransactionSuccessful();
+            return deleted;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    boolean accountHasHistory(String name) {
+        SQLiteDatabase db = getReadableDatabase();
+        return hasTransactionsFor("account", name)
+                || exists(db, "SELECT 1 FROM trashed_transactions WHERE account=?", name)
+                || exists(db, "SELECT 1 FROM recurring WHERE account=?", name);
+    }
+
+    boolean isTrashedAccount(String name) {
+        return exists(getReadableDatabase(), "SELECT 1 FROM trashed_accounts WHERE name=? COLLATE NOCASE", name);
+    }
+
+    private boolean exists(SQLiteDatabase db, String sql, String value) {
+        try (Cursor cursor = db.rawQuery(sql + " LIMIT 1", new String[]{value})) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    List<TrashEntry> trash() {
+        List<TrashEntry> entries = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.rawQuery("SELECT batch,MAX(date),MAX(COALESCE(note,'')),COUNT(*) FROM trashed_transactions GROUP BY batch ORDER BY MAX(rowid) DESC", null)) {
+            while (c.moveToNext()) entries.add(new TrashEntry(c.getString(0), c.getString(1) + " · " + c.getString(2), false));
+        }
+        try (Cursor c = db.rawQuery("SELECT id,name FROM trashed_accounts ORDER BY rowid DESC", null)) {
+            while (c.moveToNext()) entries.add(new TrashEntry(c.getString(0), c.getString(1), true));
+        }
+        return entries;
+    }
+
+    boolean restoreTrash(TrashEntry item) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            String[] key = {item.key};
+            if (item.account) {
+                if (exists(db, "SELECT 1 FROM trashed_accounts t JOIN accounts a ON a.id=t.id OR a.name=t.name COLLATE NOCASE WHERE t.id=?", item.key)) return false;
+                db.execSQL("INSERT INTO accounts(" + ACCOUNT_COLUMNS + ") SELECT " + ACCOUNT_COLUMNS + " FROM trashed_accounts WHERE id=?", key);
+                db.execSQL("INSERT OR IGNORE INTO account_types SELECT type FROM trashed_accounts WHERE id=?", key);
+                db.delete("trashed_accounts", "id=?", key);
+            } else {
+                if (exists(db, "SELECT 1 FROM trashed_transactions t WHERE batch=? AND (NOT EXISTS(SELECT 1 FROM accounts a WHERE a.name=t.account) OR EXISTS(SELECT 1 FROM transactions m WHERE m.id=t.id OR (COALESCE(t.sync_id,'')<>'' AND m.sync_id=t.sync_id) OR (COALESCE(t.transfer_ref,'')<>'' AND m.transfer_ref=t.transfer_ref)))", item.key)) return false;
+                db.execSQL("INSERT INTO transactions(" + MOVEMENT_COLUMNS + ") SELECT " + MOVEMENT_COLUMNS + " FROM trashed_transactions WHERE batch=?", key);
+                db.delete("trashed_transactions", "batch=?", key);
+            }
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    double balanceAt(String name, String end) {
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT a.balance+COALESCE(SUM(CASE t.kind WHEN 'income' THEN t.amount WHEN 'expense' THEN -t.amount ELSE 0 END),0) FROM accounts a LEFT JOIN transactions t ON t.account=a.name AND t.date<=? WHERE a.name=? GROUP BY a.id", new String[]{end, name})) {
+            return c.moveToFirst() ? c.getDouble(0) : Double.NaN;
+        }
+    }
+
+    double reconcile(String name, String date, String time, double actual, String reason) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            double difference = LedgerRules.difference(actual, balanceAt(name, date));
+            if (difference != 0) insertTransaction(db, date, time, name, ADJUSTMENT,
+                    difference > 0 ? "income" : "expense", Math.abs(difference), reason.trim(), "", null);
+            db.setTransactionSuccessful();
+            return difference;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    List<Scheduled> scheduled() {
+        List<Scheduled> list = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT id,account,kind,amount,note,first_date,frequency,occurrence FROM recurring ORDER BY id", null)) {
+            while (c.moveToNext()) list.add(new Scheduled(c.getLong(0), c.getString(1), c.getString(2), c.getDouble(3), c.getString(4), c.getString(5), c.getString(6), c.getInt(7)));
+        }
+        list.sort(java.util.Comparator.comparing(Scheduled::due));
+        return list;
+    }
+
+    void addSchedule(String account, String kind, double amount, String note, String first, String frequency) {
+        getWritableDatabase().execSQL("INSERT INTO recurring(account,kind,amount,note,first_date,frequency) VALUES(?,?,?,?,?,?)",
+                new Object[]{account, kind, amount, note, first, frequency});
+    }
+
+    void deleteSchedule(long id) {
+        getWritableDatabase().delete("recurring", "id=?", new String[]{String.valueOf(id)});
+    }
+
+    boolean postSchedule(Scheduled schedule, String today, String time) {
+        String due = schedule.due();
+        if (due.compareTo(today) > 0) return false;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try (android.database.sqlite.SQLiteStatement update = db.compileStatement("UPDATE recurring SET occurrence=occurrence+1 WHERE id=? AND occurrence=? AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=recurring.account)")) {
+            update.bindLong(1, schedule.id);
+            update.bindLong(2, schedule.occurrence);
+            if (update.executeUpdateDelete() != 1) return false;
+            insertTransaction(db, due, time, schedule.account, schedule.kind.equals("income") ? "Ingreso" : "Gasto",
+                    schedule.kind, schedule.amount, schedule.note, "", null);
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    static final class TrashEntry {
+        final String key, label;
+        final boolean account;
+        TrashEntry(String key, String label, boolean account) {
+            this.key = key;
+            this.label = label;
+            this.account = account;
+        }
+    }
+
+    static final class Scheduled {
+        final long id;
+        final String account, kind, note, first, frequency;
+        final double amount;
+        final int occurrence;
+        Scheduled(long id, String account, String kind, double amount, String note, String first, String frequency, int occurrence) {
+            this.id = id;
+            this.account = account;
+            this.kind = kind;
+            this.amount = amount;
+            this.note = note;
+            this.first = first;
+            this.frequency = frequency;
+            this.occurrence = occurrence;
+        }
+        String due() {
+            return LedgerRules.due(LocalDate.parse(first), frequency, occurrence).toString();
+        }
     }
 
     void addCategory(String name, String kind) {
@@ -596,8 +813,8 @@ public final class MoneyDb extends SQLiteOpenHelper {
             }
             for (int i = 0; i < txns.size(); i++) {
                 ImportedTxn t = txns.get(i);
-                String transferRef = null;
-                if (isTransferExpense(t) && i + 1 < txns.size() && isMatchingTransferIncome(t, txns.get(i + 1))) {
+                String transferRef = t.transferRef.isEmpty() ? null : t.transferRef;
+                if (transferRef == null && isTransferExpense(t) && i + 1 < txns.size() && isMatchingTransferIncome(t, txns.get(i + 1))) {
                     transferRef = UUID.randomUUID().toString();
                     insertTransaction(db, t.date, t.time, t.account, t.category, t.kind, t.amount, t.note, t.description, transferRef, t.syncId);
                     ImportedTxn income = txns.get(++i);
@@ -627,9 +844,9 @@ public final class MoneyDb extends SQLiteOpenHelper {
         try (Cursor c = db.rawQuery("SELECT name,kind,color FROM categories ORDER BY id", null)) {
             while (c.moveToNext()) categories.add(new ImportedCategory(c.getString(0), c.getString(1), c.getString(2)));
         }
-        try (Cursor c = db.rawQuery("SELECT date,COALESCE(time,'00:00'),account,category,kind,amount,COALESCE(note,''),COALESCE(description,''),COALESCE(sync_id,'') FROM transactions ORDER BY id", null)) {
+        try (Cursor c = db.rawQuery("SELECT date,COALESCE(time,'00:00'),account,category,kind,amount,COALESCE(note,''),COALESCE(description,''),COALESCE(sync_id,''),COALESCE(transfer_ref,'') FROM transactions ORDER BY id", null)) {
             while (c.moveToNext()) {
-                transactions.add(new ImportedTxn(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getDouble(5), c.getString(6), c.getString(7), c.getString(8)));
+                transactions.add(new ImportedTxn(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getDouble(5), c.getString(6), c.getString(7), c.getString(8), c.getString(9)));
             }
         }
         return new ImportBundle(accounts, categories, transactions, accountTypes());
@@ -642,12 +859,10 @@ public final class MoneyDb extends SQLiteOpenHelper {
         try {
             db.execSQL(
                     "DELETE FROM transactions WHERE id NOT IN (" +
-                            "SELECT MIN(id) FROM transactions GROUP BY date,COALESCE(time,'00:00')," +
+                            "SELECT MIN(id) FROM transactions WHERE category<>'Transferencia' GROUP BY date,COALESCE(time,'00:00')," +
                             "lower(trim(account)),lower(trim(category)),kind,round(amount,2)," +
-                            "lower(trim(COALESCE(note,''))),lower(trim(COALESCE(description,''))))"
+                            "lower(trim(COALESCE(note,''))),lower(trim(COALESCE(description,'')))) AND category<>'Transferencia'"
             );
-            db.execSQL("UPDATE transactions SET transfer_ref=NULL WHERE category='Transferencia'");
-            backfillTransferRefs(db);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -664,7 +879,7 @@ public final class MoneyDb extends SQLiteOpenHelper {
 
     int duplicateTransactionCount() {
         SQLiteDatabase db = getReadableDatabase();
-        String sql = "SELECT COUNT(*) FROM transactions WHERE id NOT IN (" +
+        String sql = "SELECT COUNT(*) FROM transactions WHERE category<>'Transferencia' AND id NOT IN (" +
                 "SELECT MIN(id) FROM transactions GROUP BY date,COALESCE(time,'00:00')," +
                 "lower(trim(account)),lower(trim(category)),kind,round(amount,2)," +
                 "lower(trim(COALESCE(note,''))),lower(trim(COALESCE(description,''))))";
@@ -855,11 +1070,11 @@ public final class MoneyDb extends SQLiteOpenHelper {
         List<Long> duplicateIds = new ArrayList<>();
         List<String> duplicateNames = new ArrayList<>();
         List<String> replacementNames = new ArrayList<>();
-        try (Cursor cursor = db.rawQuery("SELECT id,name FROM accounts ORDER BY id", null)) {
+        try (Cursor cursor = db.rawQuery("SELECT id,name,currency FROM accounts ORDER BY id", null)) {
             while (cursor.moveToNext()) {
                 long id = cursor.getLong(0);
                 String name = cursor.getString(1);
-                String key = accountKey(name);
+                String key = accountKey(name) + "|" + cursor.getString(2);
                 if (key.isEmpty() || !canonicalIds.containsKey(key)) {
                     canonicalIds.put(key, id);
                     canonicalNames.put(key, name);
@@ -941,7 +1156,9 @@ public final class MoneyDb extends SQLiteOpenHelper {
         final long id;
         final long linkedId;
         final String date, time, account, category, kind, note, description, transferRef, transferFrom, transferTo, syncId;
-        final double amount;
+        final double amount, amountReceived;
+        final String currency, toCurrency;
+        String receivedId = "";
         Row(long id, String date, String time, String account, String category, String kind, double amount, String note, String description) {
             this(id, date, time, account, category, kind, amount, note, description, "");
         }
@@ -949,9 +1166,9 @@ public final class MoneyDb extends SQLiteOpenHelper {
             this(id, date, time, account, category, kind, amount, note, description, transferRef, "");
         }
         Row(long id, String date, String time, String account, String category, String kind, double amount, String note, String description, String transferRef, String syncId) {
-            this(id, -1, date, time, account, category, kind, amount, note, description, transferRef, "", "", syncId);
+            this(id, -1, date, time, account, category, kind, amount, note, description, transferRef, "", "", syncId, amount, "", "");
         }
-        private Row(long id, long linkedId, String date, String time, String account, String category, String kind, double amount, String note, String description, String transferRef, String transferFrom, String transferTo, String syncId) {
+        private Row(long id, long linkedId, String date, String time, String account, String category, String kind, double amount, String note, String description, String transferRef, String transferFrom, String transferTo, String syncId, double amountReceived, String currency, String toCurrency) {
             this.id = id;
             this.linkedId = linkedId;
             this.date = date;
@@ -960,6 +1177,9 @@ public final class MoneyDb extends SQLiteOpenHelper {
             this.category = category;
             this.kind = kind;
             this.amount = amount;
+            this.amountReceived = amountReceived;
+            this.currency = currency;
+            this.toCurrency = toCurrency;
             this.note = note;
             this.description = description;
             this.transferRef = transferRef == null ? "" : transferRef;
@@ -969,12 +1189,14 @@ public final class MoneyDb extends SQLiteOpenHelper {
         }
         static Row transfer(Row expense, Row income) {
             String ref = !expense.transferRef.isEmpty() ? expense.transferRef : income.transferRef;
-            return new Row(expense.id, income.id, expense.date, expense.time, expense.account, "Transferencia", "transfer", expense.amount, expense.note, expense.description, ref, expense.account, income.account, expense.syncId);
+            Row transfer = new Row(expense.id, income.id, expense.date, expense.time, expense.account, "Transferencia", "transfer", expense.amount, expense.note, expense.description, ref, expense.account, income.account, expense.syncId, income.amount, expense.currency, income.currency);
+            transfer.receivedId = income.syncId;
+            return transfer;
         }
         Row asUnpairedTransfer() {
             String from = "expense".equals(kind) ? account : "";
             String to = "income".equals(kind) ? account : "";
-            return new Row(id, -1, date, time, account, "Transferencia", "transfer", amount, note, description, transferRef, from, to, syncId);
+            return new Row(id, -1, date, time, account, "Transferencia", "transfer", amount, note, description, transferRef, from, to, syncId, amount, currency, to.isEmpty() ? "" : currency);
         }
         boolean isTransferPart() {
             return "Transferencia".equals(category);
